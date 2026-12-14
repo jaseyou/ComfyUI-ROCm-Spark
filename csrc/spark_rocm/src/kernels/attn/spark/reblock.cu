@@ -22,10 +22,9 @@ using Key = unsigned long long;
 
 constexpr int leaf = tile;
 constexpr int landmarks = 32;
-constexpr int fanout = 16;
+constexpr int fanout = spark_fanout;
 constexpr int directions = fanout - 1;
 constexpr int max_node_rows = 4096;
-constexpr int max_node_rows_unsupervised = 8192;
 #if defined(TELA_ROCM)
 constexpr int route_smem_max_tokens = 30000;
 #else
@@ -467,9 +466,11 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / leaf;
   const int i = threadIdx.x >> 3, group = threadIdx.x & 7;
-  float acc[16] = {};
+#pragma unroll
+  for (int quarter = 0; quarter < 4; ++quarter)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) m[i * gram_stride + quarter * 32 + group * 4 + e] = 0.f;
   for (int first = 0; first < count; first += 32) {
-    float part[16] = {};
     if (first + warp < count) {
       float x[4];
       if constexpr (from_samples) {
@@ -480,22 +481,32 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
       for (int k = 0; k < 4; ++k) batch[warp * head_dim + 4 * lane + k] = round_bf16(x[k]);
     }
     __syncthreads();
-    for (int r = 0; r < min(32, count - first); ++r) {
-      const float xi = batch[r * head_dim + i];
-#pragma unroll
-      for (int quarter = 0; quarter < 4; ++quarter) {
+    const int n_rows = min(32, count - first);
+    for (int quarter = 0; quarter < 4; ++quarter) {
+      float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+      for (int r = 0; r < n_rows; ++r) {
+        const float xi = batch[r * head_dim + i];
         const float4 xj = *reinterpret_cast<const float4*>(&batch[r * head_dim + quarter * 32 + group * 4]);
-        part[quarter * 4 + 0] = fmaf(xi, xj.x, part[quarter * 4 + 0]);
-        part[quarter * 4 + 1] = fmaf(xi, xj.y, part[quarter * 4 + 1]);
-        part[quarter * 4 + 2] = fmaf(xi, xj.z, part[quarter * 4 + 2]);
-        part[quarter * 4 + 3] = fmaf(xi, xj.w, part[quarter * 4 + 3]);
+        p0 = fmaf(xi, xj.x, p0);
+        p1 = fmaf(xi, xj.y, p1);
+        p2 = fmaf(xi, xj.z, p2);
+        p3 = fmaf(xi, xj.w, p3);
       }
+      float* dst = m + i * gram_stride + quarter * 32 + group * 4;
+      dst[0] += p0;
+      dst[1] += p1;
+      dst[2] += p2;
+      dst[3] += p3;
     }
-    for (int e = 0; e < 16; ++e) acc[e] += part[e];
     __syncthreads();
   }
-  for (int quarter = 0; quarter < 4; ++quarter)
-    for (int e = 0; e < 4; ++e) m[i * gram_stride + quarter * 32 + group * 4 + e] = __fdiv_rn(acc[quarter * 4 + e], float(count));
+  const float inv_count = 1.f / float(count);
+#pragma unroll
+  for (int quarter = 0; quarter < 4; ++quarter) {
+    float* dst = m + i * gram_stride + quarter * 32 + group * 4;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) dst[e] *= inv_count;
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
@@ -541,6 +552,122 @@ __global__ void __launch_bounds__(project_threads, 2)
   Row* a = reinterpret_cast<Row*>(l_tri + project_tri_blocks);
   const int h = h0 + blockIdx.x, tile_blk = blockIdx.y;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = domain.video_tokens;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+  // ROCm 原生硬件 v_wmma_f32_16x16x16_bf16 路径：预转置 l_tri[blk][c*16 + k]，零 __shfl 转换、零溢栈！
+  const uint4* source = reinterpret_cast<const uint4*>(factor + std::size_t(h) * head_dim * head_dim);
+  for (int index = threadIdx.x; index < head_dim * head_dim / 8; index += project_threads) {
+    const int row = index >> 4, col8 = index & 15;
+    const int ks = row >> 4, pair = col8 >> 1;
+    if (pair <= ks) {
+      const int blk = (ks * (ks + 1)) / 2 + pair;
+      const uint4 raw8 = source[index];
+      const __nv_bfloat16* vals = reinterpret_cast<const __nv_bfloat16*>(&raw8);
+      const int k_loc = row & 15;
+      const int c_base = (col8 & 1) * 8;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) l_tri[blk][(c_base + j) * 16 + k_loc] = vals[j];
+    }
+  }
+  __syncthreads();
+  const int l_lo = lane & 15, l_hi = lane >> 4;
+  for (int chunk = 0; chunk < project_chunks; ++chunk) {
+    const int base_row = (tile_blk * project_chunks + chunk) * project_rows;
+    if (base_row >= n) break;
+    const int first = base_row + warp * 16;
+    for (int r = 0; r < 16; ++r) {
+      float x[4] = {0.f, 0.f, 0.f, 0.f};
+      if (first + r < n) {
+        const int e = domain.rows[first + r];
+        if constexpr (from_int8) {
+          const uint32_t w = *reinterpret_cast<const uint32_t*>(k_int8 + (std::size_t(e) * domain.heads + h) * head_dim + 4 * lane);
+          const float sc = k_scale[std::size_t(e) * domain.heads + h];
+          x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc;
+          x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc;
+          x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
+          x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
+        } else {
+          load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+        }
+      }
+      const __nv_bfloat162 lo = __floats2bfloat162_rn(x[0], x[1]), hi = __floats2bfloat162_rn(x[2], x[3]);
+      *reinterpret_cast<uint2*>(&a[warp * 16 + r][4 * lane]) =
+          make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
+    }
+    __syncwarp();
+
+    float row_norm[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    // 分 2 趟（每次 4 个 16 列输出瓦片 = 32 VGPR），0 溢栈并直接合并写 kp
+#pragma unroll
+    for (int pbase = 0; pbase < 8; pbase += 4) {
+      ptx::rocm_float8 acc[4] = {
+          {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
+          {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
+          {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
+          {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},
+      };
+      for (int ks = pbase; ks < 8; ++ks) {
+        const int blk_base = (ks * (ks + 1)) / 2;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+        const ptx::rocm_bf16_8 fb = *reinterpret_cast<const ptx::rocm_bf16_8*>(&a[warp * 16 + l_lo][ks * 16 + l_hi * 8]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int pair = pbase + j;
+          if (pair <= ks) {
+            const ptx::rocm_bf16_8 fa = *reinterpret_cast<const ptx::rocm_bf16_8*>(&l_tri[blk_base + pair][l_lo * 16 + l_hi * 8]);
+            acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fb, fa, acc[j]);
+          }
+        }
+#else
+        const ptx::rocm_bf16_16 fb = *reinterpret_cast<const ptx::rocm_bf16_16*>(&a[warp * 16 + l_lo][ks * 16]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int pair = pbase + j;
+          if (pair <= ks) {
+            const ptx::rocm_bf16_16 fa = *reinterpret_cast<const ptx::rocm_bf16_16*>(&l_tri[blk_base + pair][l_lo * 16]);
+            acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fb, fa, acc[j]);
+          }
+        }
+#endif
+      }
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+        const int row_loc = l_hi * 8 + r;
+#else
+        const int row_loc = r * 2 + l_hi;
+#endif
+        const int dst_row = first + row_loc;
+        if (dst_row < n) {
+          __nv_bfloat16* dst_p = kp + (std::size_t(h) * n + dst_row) * head_dim + pbase * 16 + l_lo;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const __nv_bfloat16 bf = __float2bfloat16_rn(acc[j][r]);
+            dst_p[j * 16] = bf;
+            const float fv = __bfloat162float(bf);
+            row_norm[r] = fmaf(fv, fv, row_norm[r]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      float rn = row_norm[r];
+      rn += __shfl_xor(rn, 1);
+      rn += __shfl_xor(rn, 2);
+      rn += __shfl_xor(rn, 4);
+      rn += __shfl_xor(rn, 8);
+      if (l_lo == 0) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+        const int row_loc = l_hi * 8 + r;
+#else
+        const int row_loc = r * 2 + l_hi;
+#endif
+        if (first + row_loc < n) norms[std::size_t(h) * n + first + row_loc] = rn;
+      }
+    }
+    __syncwarp();
+  }
+#else
   const uint4* source = reinterpret_cast<const uint4*>(factor + std::size_t(h) * head_dim * head_dim);
   for (int index = threadIdx.x; index < head_dim * head_dim / 8; index += project_threads) {
     const int row = index >> 4, col8 = index & 15;
@@ -613,6 +740,7 @@ __global__ void __launch_bounds__(project_threads, 2)
             *reinterpret_cast<const uint2*>(&a[warp * 16 + r][4 * lane]);
     __syncwarp();
   }
+#endif
 }
 
 __device__ __forceinline__ int block_ballot_prefix(bool pred, int* warp_counts, int& chunk_total) {
@@ -796,7 +924,7 @@ struct LevelLayout {
   int rec_warps;
   bool direct_wanted;
 };
-__host__ __device__ inline LevelLayout level_layout(int rows, int max_children, bool has_teacher) {
+__host__ __device__ constexpr LevelLayout level_layout(int rows, int max_children, bool has_teacher) {
   std::size_t padded = 1;
   while (padded < std::size_t(rows)) padded *= 2;
   const bool direct_wanted = (max_children > 2);
@@ -830,6 +958,12 @@ __host__ __device__ inline LevelLayout level_layout(int rows, int max_children, 
   l.total = l.forced + (has_teacher ? rows : 0);
   return l;
 }
+
+static_assert(spark_max_node_rows % leaf == 0, "a node holds whole leaves");
+static_assert(level_layout(spark_max_node_rows, fanout, false).total <= spark_smem_ceiling,
+              "spark_max_node_rows overflows the per-block shared-memory opt-in ceiling");
+static_assert(level_layout(max_node_rows, fanout, true).total <= spark_smem_ceiling,
+              "max_node_rows overflows the per-block shared-memory opt-in ceiling");
 
 #if defined(TELA_ROCM)
 unsigned char* rocm_level_scratch(std::size_t bytes) {
@@ -1057,7 +1191,7 @@ void check_call(const Source& src, const Domain& domain) {
 void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher, float* scores, float* margin, int tokens,
                   int leaves, int level, const Level& shape, int h0, int g_heads, Quant quant, cudaStream_t stream) {
   const int rows = shape.max_leaves * leaf;
-  const int limit = teacher ? max_node_rows : max_node_rows_unsupervised;
+  const int limit = teacher ? max_node_rows : spark_max_node_rows;
   if (rows > limit) throw std::runtime_error("reblock: a node of " + std::to_string(rows) + " rows at level " + std::to_string(level) + " is over the " + std::to_string(limit) + " the planner sorts");
   const LevelLayout layout = level_layout(rows, shape.max_children, teacher != nullptr);
   std::size_t bytes = layout.total;

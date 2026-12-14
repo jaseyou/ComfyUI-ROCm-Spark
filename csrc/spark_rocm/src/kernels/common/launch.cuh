@@ -31,4 +31,42 @@ inline int configure_smem(int dyn_bytes) {
   return dev;
 }
 
+template <cudaDeviceAttr Attr>
+inline int device_attr(int dev = -1) {
+  static std::array<std::atomic<int>, 64> cache{};
+  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 64) {
+    if (const int hit = cache[dev].load(std::memory_order_acquire)) return hit - 1;
+  }
+  int val = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&val, Attr, dev));
+  if (dev >= 0 && dev < 64) cache[dev].store(val + 1, std::memory_order_release);
+  return val;
+}
+
+inline int device_sm_count(int dev = -1) { return device_attr<cudaDevAttrMultiProcessorCount>(dev); }
+
+inline int device_smem_per_sm(int dev = -1) { return device_attr<cudaDevAttrMaxSharedMemoryPerMultiprocessor>(dev); }
+
+inline int device_cc(int dev = -1) {
+  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
+  return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) * 10 + device_attr<cudaDevAttrComputeCapabilityMinor>(dev);
+}
+
+inline bool device_has_fp8(int dev = -1) {
+#if defined(TELA_ROCM)
+  (void)dev;
+  return false;
+#else
+  return device_cc(dev) >= 89;
+#endif
+}
+
+inline bool device_has_fp4(int dev = -1) {
+  const int cc = device_cc(dev);
+  return cc == 120 || cc == 121;
+}
+
+inline bool device_supports_pdl(int dev = -1) { return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) >= 9; }
+
 }

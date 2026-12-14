@@ -8,40 +8,34 @@ namespace h3::attn::spark {
 namespace {
 
 constexpr int warps = 8, threads = warps * 32;
-constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words per channel: bank-conflict-free transpose in smem
-
-__device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
-#if __CUDA_ARCH__ >= 890
-  constexpr float s = k_fp8_v_max / 127.0f;
-  return static_cast<std::int8_t>(ptx::pack_e4m3(float(q) * s, 0.f, 0.f, 0.f) & 0xffu);
-#else
-  (void)q;
-  __trap();
-  return 0;
-#endif
-}
+constexpr int vt_stride = tile / 4 + 1;  // 17 uint32 words/channel: bank-conflict-free transpose in smem
 
 template <bool is_qkv, bool is_fp8_v, bool fuse_pool>
 __global__ void __launch_bounds__(threads)
     quantize_summarize_kv_kernel(const Source src, Buffers b, const std::int32_t* key_permutation,
-                                 const std::int32_t* order, int rows, int tiles, int padded, int video_tokens) {
+                                 const std::int32_t* order, int rows, int tiles, int padded, int video_tokens,
+                                 int heads) {
   __shared__ __align__(16) union {
     __nv_bfloat16 bf16[tile * head_dim];
     uint32_t vt[head_dim * vt_stride];
   } smem;
   __shared__ SummaryScratch sc;
+  h3::kernels::pdl_wait();
 
-  const int kb = blockIdx.x, h = blockIdx.y;
+  const int h = int(blockIdx.y) * 8 + (int(blockIdx.x) & 7);
+  const int kb = int(blockIdx.z) * tile + (int(blockIdx.x) >> 3);
+  if (h >= heads || kb >= tiles) return;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = kb * tile, len = min(tile, rows - t0);
 
-  float km_d = 0.f, a_d = 0.f, inv_vs_d = 0.f;
-  if (tid < head_dim) {
-    km_d = b.k_mean[h * head_dim + tid];
-    a_d = b.anchor[h * head_dim + tid];
-    inv_vs_d = 1.f / b.v_scale[h * head_dim + tid];
-    sc.k_mean[tid] = km_d;
-    sc.anchor[tid] = a_d;
+  const int ch = tid & (head_dim - 1), half = tid >> 7;
+  float km_d = 0.f, a_d = 0.f;
+  const float inv_vs_ch = 1.f / b.v_scale[h * head_dim + ch];
+  if (!half) {
+    km_d = b.k_mean[h * head_dim + ch];
+    a_d = b.anchor[h * head_dim + ch];
+    sc.k_mean[ch] = km_d;
+    sc.anchor[ch] = a_d;
   }
   __syncthreads();
 
@@ -58,7 +52,7 @@ __global__ void __launch_bounds__(threads)
         packed = pack_bf16x4(x);
         unpack_bf16x4(packed, x);
       } else {
-        packed = *reinterpret_cast<const uint2*>(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        packed = l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
         unpack_bf16x4(packed, x);
       }
       *reinterpret_cast<uint2*>(smem.bf16 + s * head_dim + 4 * lane) = packed;
@@ -71,11 +65,11 @@ __global__ void __launch_bounds__(threads)
       const float scale = fmaxf(a / 127.0f, 1e-8f);
       if (lane == 0) b.k_scale[k_first + p] = make_float2(scale, 0.f);
       const float inv = 1.f / scale;
-      *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + permute_dim(4 * lane)) =
-          pack_clamped_s8x4(diff[0], diff[1], diff[2], diff[3], inv);
+      l2::store_u32_cs(b.k + (k_first + p) * head_dim + permute_dim(4 * lane),
+                       pack_clamped_s8x4(diff[0], diff[1], diff[2], diff[3], inv));
     } else {
       if (lane == 0) b.k_scale[k_first + p] = make_float2(0.f, k_neg);
-      *reinterpret_cast<uint32_t*>(b.k + (k_first + p) * head_dim + permute_dim(4 * lane)) = 0u;
+      l2::store_u32_cs(b.k + (k_first + p) * head_dim + permute_dim(4 * lane), 0u);
     }
   }
   __syncthreads();
@@ -103,37 +97,72 @@ __global__ void __launch_bounds__(threads)
   for (int i = warp; i < len; i += warps) {
     const int e = sc.e_row[i];
     *reinterpret_cast<uint2*>(smem.bf16 + i * head_dim + 4 * lane) =
-        *reinterpret_cast<const uint2*>(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
   }
   __syncthreads();
 
-  uint32_t vq[tile / 4];
-  if (tid < head_dim) {
-    float sv = 0.f;
+  constexpr int half_groups = tile / 8;
+  uint32_t vq[half_groups];
+  float sv = 0.f;
+#if defined(TELA_ROCM) && (defined(__gfx1201__) || defined(__gfx1200__))
+  // RDNA4 (gfx1201): 硬件 v_cvt_pk_fp8_f32 直接将 vf * inv_vs_ch ([-127, 127]) 编码为 OCP E4M3FN，
+  // 钳制到 [-448, 448] 防 NaN，与 exact_sparse_rocm_gfx12 / exact_dense_rocm_gfx12 原位 FP8 WMMA 严丝合缝。
 #pragma unroll
-    for (int g = 0; g < tile / 4; ++g) {
-      uint32_t word = 0u;
+  for (int g = 0; g < half_groups; ++g) {
+    float vs4[4] = {0.f, 0.f, 0.f, 0.f};
+    const int i_base = (half * half_groups + g) * 4;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int i = g * 4 + j;
-        if (i < len) {
-          const float vf = __bfloat162float(smem.bf16[i * head_dim + tid]);
-          sv = fmaf(sc.scores[i], vf, sv);
-          const uint32_t q = static_cast<uint32_t>(static_cast<std::uint8_t>(to_int8(vf, inv_vs_d)));
-          word |= q << (j * 8);
-        }
+    for (int j = 0; j < 4; ++j) {
+      const int i = i_base + j;
+      if (i < len) {
+        const float vf = __bfloat162float(smem.bf16[i * head_dim + ch]);
+        sv = fmaf(sc.scores[i], vf, sv);
+        vs4[j] = fminf(fmaxf(vf * inv_vs_ch, -448.f), 448.f);
       }
-
-      if constexpr (is_fp8_v) word = s8x4_to_e4m3x4(word);
-      vq[g] = word;
     }
-    sv /= sc.sden;
-    const __nv_bfloat16 sv_bf = __float2bfloat16(sv);
-    std::int8_t sv_q = to_int8(__bfloat162float(sv_bf), inv_vs_d);
-    if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
-    std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (padded / tile) + (kb / tile)) * head_dim + tid) * tile;
-    sv_row[kb % tile] = sv_q;
+    uint32_t word = 0u;
+    word = __builtin_amdgcn_cvt_pk_fp8_f32(vs4[0], vs4[1], word, false);
+    word = __builtin_amdgcn_cvt_pk_fp8_f32(vs4[2], vs4[3], word, true);
+    vq[g] = word;
+  }
+  if (half) sc.reduce[ch] = sv;
+  __syncthreads();
 
+  if (!half) {
+    const float sv_tot = (sv + sc.reduce[ch]) / sc.sden;
+    const __nv_bfloat16 sv_bf = __float2bfloat16(sv_tot);
+    const float sv_scaled = fminf(fmaxf(__bfloat162float(sv_bf) * inv_vs_ch, -448.f), 448.f);
+    const uint32_t sv_pk = __builtin_amdgcn_cvt_pk_fp8_f32(sv_scaled, 0.f, 0u, false);
+    const std::int8_t sv_q = static_cast<std::int8_t>(sv_pk & 0xFFu);
+#else
+#pragma unroll
+  for (int g = 0; g < half_groups; ++g) {
+    uint32_t word = 0u;
+    const int i_base = (half * half_groups + g) * 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int i = i_base + j;
+      if (i < len) {
+        const float vf = __bfloat162float(smem.bf16[i * head_dim + ch]);
+        sv = fmaf(sc.scores[i], vf, sv);
+        const uint32_t q = static_cast<uint32_t>(static_cast<std::uint8_t>(to_int8(vf, inv_vs_ch)));
+        word |= q << (j * 8);
+      }
+    }
+    if constexpr (is_fp8_v) word = s8x4_to_e4m3x4(word);
+    vq[g] = word;
+  }
+  if (half) sc.reduce[ch] = sv;
+  __syncthreads();
+
+  if (!half) {
+    const float sv_tot = (sv + sc.reduce[ch]) / sc.sden;
+    const __nv_bfloat16 sv_bf = __float2bfloat16(sv_tot);
+    std::int8_t sv_q = to_int8(__bfloat162float(sv_bf), inv_vs_ch);
+    if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
+#endif
+    std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (padded / tile) + (kb / tile)) * head_dim + ch) * tile;
+    sv_row[kb % tile] = sv_q;
     if (kb == tiles - 1) {
       const int rem = tiles % tile;
       if (rem != 0) {
@@ -141,29 +170,30 @@ __global__ void __launch_bounds__(threads)
       }
     }
   }
-  __syncthreads();
-
-  if (tid < head_dim) {
 #pragma unroll
-    for (int g = 0; g < tile / 4; ++g) smem.vt[tid * vt_stride + g] = vq[g];
-  }
+  for (int g = 0; g < half_groups; ++g) smem.vt[ch * vt_stride + half * half_groups + g] = vq[g];
   __syncthreads();
 
   std::int8_t* v_dst = b.v_t + (std::size_t(h) * tiles + kb) * (head_dim * tile);
   const int c_sub = tid >> 2, q4 = tid & 3;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
 #pragma unroll
   for (int rep = 0; rep < 2; ++rep) {
-    const int ch = rep * 64 + c_sub;
-    const uint32_t* p = smem.vt + ch * vt_stride + q4 * 4;
-    *reinterpret_cast<uint4*>(v_dst + ch * tile + q4 * 16) = make_uint4(p[0], p[1], p[2], p[3]);
+    const int c_out = rep * 64 + c_sub;
+    const uint32_t* p = smem.vt + c_out * vt_stride + q4 * 4;
+    l2::st16<l2::Evict::first>(v_dst + c_out * tile + q4 * 16, make_uint4(p[0], p[1], p[2], p[3]), pol);
   }
+  h3::kernels::pdl_launch_dependents();
 }
 
 template <bool is_qkv, bool is_fp8_v, bool fuse_pool>
 void launch_summarize(const Source& src, const Dims& dims, const std::int32_t* key_permutation,
                       const std::int32_t* order, const Buffers& b, cudaStream_t stream) {
-  quantize_summarize_kv_kernel<is_qkv, is_fp8_v, fuse_pool><<<dim3(dims.tiles, dims.heads), threads, 0, stream>>>(
-      src, b, key_permutation, order, dims.rows, dims.tiles, dims.padded, dims.video_tokens);
+  const int h_groups = (dims.heads + 7) / 8;
+  const int t_groups = (dims.tiles + tile - 1) / tile;
+  quantize_summarize_kv_kernel<is_qkv, is_fp8_v, fuse_pool>
+      <<<dim3(8 * tile, h_groups, t_groups), threads, 0, stream>>>(
+          src, b, key_permutation, order, dims.rows, dims.tiles, dims.padded, dims.video_tokens, dims.heads);
   CUDA_CHECK(cudaGetLastError());
 }
 

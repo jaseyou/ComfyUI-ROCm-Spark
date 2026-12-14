@@ -10,100 +10,185 @@ from . import spark_ops
 
 logger = logging.getLogger("ComfyUI-ROCm-Spark")
 
+_LAYOUT_PARSE_CACHE: dict[tuple, Tuple[Optional[Tuple[Tuple[int, int], ...]], Optional[Tuple[int, int, int]], int]] = {}
+
 
 def _extract_minimax_h3_sparse_info(
     layout: Any, total_rows: int
-) -> Tuple[Optional[list[int]], Optional[Tuple[int, int, int]]]:
-    """解析 ComfyUI MiniMax-H3 的 PackedLayout，精准切出视频稀疏行与 3D 网格，
-    保证文本、音频、参考图、首尾帧条件全部留在全稠密尾段（音画 100% 同步无失真）。"""
+) -> Tuple[Optional[Tuple[Tuple[int, int], ...]], Optional[Tuple[int, int, int]], int]:
+    """解析并缓存 ComfyUI MiniMax-H3 的 PackedLayout，以紧凑区间元组切出视频稀疏段与 3D 网格，
+    保证文本、音频、参考图、首尾帧条件全部留在全稠密尾段（零 Python 大列表构建，查表 < 2 微秒）。"""
     if layout is None:
-        return None, None
+        return None, None, (total_rows // 64) * 64
     segments = getattr(layout, "segments", None)
     if not segments:
-        return None, None
+        return None, None, (total_rows // 64) * 64
 
-    video_rows: list[int] = []
+    sig_attr = getattr(layout, "signature", None)
+    sig_key = tuple(int(x) for x in sig_attr) if sig_attr is not None else None
+    try:
+        seg_key = tuple(tuple(s) for s in segments)
+    except Exception:
+        seg_key = None
+
+    cache_key = (total_rows, seg_key, sig_key) if seg_key is not None else None
+    if cache_key is not None:
+        hit = _LAYOUT_PARSE_CACHE.get(cache_key)
+        if hit is not None:
+            return hit
+
+    video_ranges: list[Tuple[int, int]] = []
+    v_raw = 0
     cursor = 0
     for seg in segments:
         if len(seg) == 3:
-            # ComfyUI PackedLayout.segments 标准格式: (start, stop, kind)
             start, stop, kind = int(seg[0]), int(seg[1]), seg[2]
-            if kind == "video":
-                video_rows.extend(range(start, stop))
+            if kind == "video" and stop > start:
+                if video_ranges and video_ranges[-1][1] == start:
+                    video_ranges[-1] = (video_ranges[-1][0], stop)
+                else:
+                    video_ranges.append((start, stop))
+                v_raw += stop - start
             cursor = max(cursor, stop)
         elif len(seg) == 2:
             kind, count = seg[0], int(seg[1])
-            if kind == "video":
-                video_rows.extend(range(cursor, cursor + count))
+            if kind == "video" and count > 0:
+                if video_ranges and video_ranges[-1][1] == cursor:
+                    video_ranges[-1] = (video_ranges[-1][0], cursor + count)
+                else:
+                    video_ranges.append((cursor, cursor + count))
+                v_raw += count
             cursor += count
         else:
-            return None, None
+            return None, None, (total_rows // 64) * 64
 
-    if cursor != total_rows or len(video_rows) < 128:
-        return None, None
+    if cursor != total_rows or v_raw < 128:
+        return None, None, (total_rows // 64) * 64
 
     grid_3d = None
-    sig = getattr(layout, "signature", None)
-    if sig is not None and len(sig) >= 4:
-        # signature = (text_len, latent_t, lat_h, lat_w, audio_t)
-        _, lat_t, lat_h, lat_w = int(sig[0]), int(sig[1]), int(sig[2]), int(sig[3])
+    if sig_key is not None and len(sig_key) >= 4:
+        _, lat_t, lat_h, lat_w = sig_key[0], sig_key[1], sig_key[2], sig_key[3]
         for ph, pw in ((lat_h // 2, lat_w // 2), ((lat_h + 1) // 2, (lat_w + 1) // 2)):
-            if ph > 0 and pw > 0 and lat_t * ph * pw == len(video_rows):
+            if ph > 0 and pw > 0 and lat_t * ph * pw == v_raw:
                 grid_3d = (lat_t, ph, pw)
                 break
-    return video_rows, grid_3d
+
+    v_tokens = (v_raw // 64) * 64
+    res = (tuple(video_ranges), grid_3d, v_tokens)
+    if cache_key is not None:
+        if len(_LAYOUT_PARSE_CACHE) >= 32:
+            _LAYOUT_PARSE_CACHE.clear()
+        _LAYOUT_PARSE_CACHE[cache_key] = res
+    return res
 
 
 class _SparkRuntimeState:
-    """每个模型克隆实例独立的运行时步数与主存置换表缓存（0 MiB 常驻显存）。"""
+    """每个模型克隆实例独立的运行时步数与置换表缓存。
+
+    v2 宿主优化：
+    1) 缓存 sigmas / sample_sigmas CPU 值，将每步 100 次 GPU->CPU 同步压到仅 1 次；
+    2) 追踪 GPU 驻留字节数，并在最后一步自动逐层释放 GPU 置换表，确保 VAE 解码前 0 MiB 残留。
+    """
 
     def __init__(self) -> None:
         self.last_sigma: Optional[float] = None
         self.step_idx: int = 0
+        self.total_steps: int = 0
         self.last_shape_sig: Optional[tuple] = None
         self.perm_cache: dict[tuple, torch.Tensor] = {}
+        self.gpu_cached_bytes: int = 0
         self.stats_sparse: int = 0
         self.stats_dense: int = 0
         self.logged_first_sparse: bool = False
+        # 步数同步缓存：避免每层重复 .item() / .cpu().tolist()
+        self._cached_sigmas_key: Optional[tuple] = None
+        self._cached_sigma_val: float = 0.0
+        self._cached_table_key: Optional[tuple] = None
+        self._cached_steps_arr: Optional[list[float]] = None
+
+    def clear_perms(self) -> None:
+        self.perm_cache.clear()
+        self.gpu_cached_bytes = 0
 
     def reset(self) -> None:
         self.last_sigma = None
         self.step_idx = 0
+        self.total_steps = 0
         self.last_shape_sig = None
-        self.perm_cache.clear()
+        self.clear_perms()
+        self._cached_sigmas_key = None
+        self._cached_table_key = None
+        self._cached_steps_arr = None
 
-    def resolve_step(self, transformer_options: dict, shape_sig: tuple) -> int:
+    def store_perm(self, key: tuple, tensor: torch.Tensor) -> None:
+        old = self.perm_cache.get(key)
+        if old is not None and old.is_cuda:
+            self.gpu_cached_bytes = max(0, self.gpu_cached_bytes - old.numel() * old.element_size())
+        self.perm_cache[key] = tensor
+        if tensor.is_cuda:
+            self.gpu_cached_bytes += tensor.numel() * tensor.element_size()
+
+    def evict_perm(self, key: tuple) -> None:
+        old = self.perm_cache.pop(key, None)
+        if old is not None and old.is_cuda:
+            self.gpu_cached_bytes = max(0, self.gpu_cached_bytes - old.numel() * old.element_size())
+
+    def _read_scalar_cached(self, sigmas: torch.Tensor, blk_idx: int) -> float:
+        key = (id(sigmas), sigmas.data_ptr(), sigmas.storage_offset(), sigmas.device.type)
+        if blk_idx > 0 and key == self._cached_sigmas_key:
+            return self._cached_sigma_val
+        val = float(sigmas.reshape(-1)[0].item())
+        self._cached_sigmas_key = key
+        self._cached_sigma_val = val
+        return val
+
+    def _read_table_cached(self, sample_sigmas: torch.Tensor) -> list[float]:
+        key = (
+            id(sample_sigmas),
+            sample_sigmas.data_ptr(),
+            sample_sigmas.storage_offset(),
+            sample_sigmas.numel(),
+            sample_sigmas.device.type,
+        )
+        if key == self._cached_table_key and self._cached_steps_arr is not None:
+            return self._cached_steps_arr
+        arr = sample_sigmas[:-1].detach().float().cpu().tolist()
+        self._cached_table_key = key
+        self._cached_steps_arr = arr
+        return arr
+
+    def resolve_step(self, transformer_options: dict, shape_sig: tuple) -> Tuple[int, int]:
         if self.last_shape_sig is not None and self.last_shape_sig != shape_sig:
-            # 滑窗或新分辨率变化，清空旧置换表
-            self.perm_cache.clear()
+            self.clear_perms()
         self.last_shape_sig = shape_sig
 
         sigmas = transformer_options.get("sigmas")
         if sigmas is None:
-            return 0
-        cur_sigma = float(sigmas.flatten()[0].item())
+            return 0, 0
+        blk_idx = int(transformer_options.get("block_index", -1))
+        cur_sigma = self._read_scalar_cached(sigmas, blk_idx)
 
         sample_sigmas = transformer_options.get("sample_sigmas")
         if sample_sigmas is not None and sample_sigmas.numel() >= 2:
-            # 用完整时间步表精确定位当前步（兼容滑窗、重采样与 CFG）
-            steps_arr = sample_sigmas[:-1].detach().float().cpu().tolist()
-            best_idx = min(range(len(steps_arr)), key=lambda i: abs(steps_arr[i] - cur_sigma))
+            steps_arr = self._read_table_cached(sample_sigmas)
+            total_steps = len(steps_arr)
+            self.total_steps = total_steps
+            best_idx = min(range(total_steps), key=lambda i: abs(steps_arr[i] - cur_sigma))
             if best_idx == 0 and self.step_idx > 0:
-                self.perm_cache.clear()
+                self.clear_perms()
                 self.logged_first_sparse = False
             self.step_idx = best_idx
             self.last_sigma = cur_sigma
-            return best_idx
+            return best_idx, total_steps
 
-        # 兜底：无 sample_sigmas 时根据 sigma 递减追踪步数
         if self.last_sigma is None or cur_sigma > self.last_sigma + 1e-5:
             self.step_idx = 0
-            self.perm_cache.clear()
+            self.clear_perms()
             self.logged_first_sparse = False
         elif abs(cur_sigma - self.last_sigma) > 1e-5:
             self.step_idx += 1
         self.last_sigma = cur_sigma
-        return self.step_idx
+        return self.step_idx, 0
 
 
 class ApplyRocmSparkAttention:
@@ -149,10 +234,19 @@ class ApplyRocmSparkAttention:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "首个稀疏步将每层的重排置换表缓存在主机内存（0 MiB 显存），后续稀疏步直接复用免重排。",
+                        "tooltip": "首个稀疏步缓存每层重排置换表，后续稀疏步直接复用免重排（最后一步用完即自动释放）。",
                     },
                 ),
-            }
+            },
+            "optional": {
+                "perm_cache_mode": (
+                    ["auto", "pinned_cpu", "gpu"],
+                    {
+                        "default": "auto",
+                        "tooltip": "auto: 显存宽裕时零拷贝驻留 GPU、紧凑时自动退回锁页内存异步 DMA；pinned_cpu: 严格 0 MiB 常驻显存；gpu: 强制零拷贝驻留 GPU。",
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("MODEL",)
@@ -167,6 +261,7 @@ class ApplyRocmSparkAttention:
         topk: float = 0.20,
         min_seq_len: int = 8192,
         reuse_reblock: bool = True,
+        perm_cache_mode: str = "auto",
     ):
         m = model.clone()
         if not enabled:
@@ -181,7 +276,6 @@ class ApplyRocmSparkAttention:
                            skip_reshape=False, skip_output_reshape=False, **kwargs):
             transformer_options = kwargs.get("transformer_options") or {}
 
-            # 1. 不适用场景直接零开销透传给原生注意力（含 mask、GQA、非 BF16/FP16、非自注意力等）
             if mask is not None or kwargs.get("enable_gqa", False):
                 state.stats_dense += 1
                 return orig_func(
@@ -215,7 +309,6 @@ class ApplyRocmSparkAttention:
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
-            # 检查自定义 scale（Spark 内核固定使用 1/sqrt(128)）
             custom_scale = kwargs.get("scale", None)
             if custom_scale is not None and abs(float(custom_scale) - (1.0 / math.sqrt(128.0))) > 1e-4:
                 state.stats_dense += 1
@@ -224,10 +317,8 @@ class ApplyRocmSparkAttention:
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
-            # 2. 解析 MiniMax-H3 分段布局或通用模型序列布局
             h3_layout = transformer_options.get("minimax_h3_layout")
-            video_rows, grid_3d = _extract_minimax_h3_sparse_info(h3_layout, seq_q)
-            v_tokens = ((len(video_rows) // 64) * 64) if video_rows is not None else ((seq_q // 64) * 64)
+            video_ranges, grid_3d, v_tokens = _extract_minimax_h3_sparse_info(h3_layout, seq_q)
             if v_tokens < 128:
                 state.stats_dense += 1
                 return orig_func(
@@ -236,7 +327,7 @@ class ApplyRocmSparkAttention:
                 )
 
             shape_sig = (bsz, heads, seq_q, v_tokens)
-            step_idx = state.resolve_step(transformer_options, shape_sig)
+            step_idx, total_steps = state.resolve_step(transformer_options, shape_sig)
             if step_idx < warmup_steps:
                 state.stats_dense += 1
                 return orig_func(
@@ -244,31 +335,40 @@ class ApplyRocmSparkAttention:
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
-            # 3. 执行原生 ROCm v_wmma Spark 稀疏注意力（自动按层与 CFG 分支缓存/复用重排表）
             blk_idx = int(transformer_options.get("block_index", -1))
             cond_tag = tuple(transformer_options.get("cond_or_uncond", (0,)))
             cache_key = (blk_idx, cond_tag)
+            is_last_step = total_steps > 0 and step_idx >= total_steps - 1
             cached_perm = state.perm_cache.get(cache_key) if (reuse_reblock and blk_idx >= 0) else None
             try:
                 orig_dtype = q.dtype
-                out_3d, perm_cpu = spark_ops.spark_attention_bf16(
+                out_3d, perm_out = spark_ops.spark_attention_bf16(
                     q_4d,
                     k_4d,
                     v_4d,
                     topk=topk,
-                    video_row_indices=video_rows,
+                    video_row_ranges=video_ranges,
                     grid_3d=grid_3d,
                     cached_perm_cpu=cached_perm,
+                    perm_cache_mode=perm_cache_mode,
+                    gpu_cached_bytes=state.gpu_cached_bytes,
                 )
-                if reuse_reblock and blk_idx >= 0 and cached_perm is None:
-                    state.perm_cache[cache_key] = perm_cpu
+                if reuse_reblock and blk_idx >= 0:
+                    if is_last_step:
+                        # 最后一步用完立刻逐层回收 GPU/锁页缓存，VAE 解码前自动 0 MiB 残留
+                        state.evict_perm(cache_key)
+                    elif cached_perm is None:
+                        state.store_perm(cache_key, perm_out)
+
                 state.stats_sparse += 1
                 if not state.logged_first_sparse:
                     state.logged_first_sparse = True
+                    store_loc = "GPU(零拷贝)" if perm_out.is_cuda else ("PinnedCPU(异步DMA)" if perm_out.is_pinned() else "CPU")
                     logger.info(
-                        "ComfyUI-ROCm-Spark 首次命中稀疏注意力: seq=%d, video_tokens=%d, heads=%d, "
-                        "grid_3d=%s, topk=%.2f, step=%d, warmup=%d, reuse_reblock=%s",
-                        seq_q, v_tokens, heads, grid_3d, topk, step_idx, warmup_steps, reuse_reblock,
+                        "ComfyUI-ROCm-Spark v2 首次命中稀疏注意力: seq=%d, video_tokens=%d, heads=%d, "
+                        "grid_3d=%s, topk=%.2f, step=%d/%d, warmup=%d, reuse=%s, perm=%s",
+                        seq_q, v_tokens, heads, grid_3d, topk, step_idx, total_steps, warmup_steps,
+                        reuse_reblock, store_loc,
                     )
                 if out_3d.dtype != orig_dtype:
                     out_3d = out_3d.to(orig_dtype)

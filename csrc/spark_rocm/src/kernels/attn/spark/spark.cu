@@ -77,6 +77,7 @@ Buffers carve(void* workspace, const Dims& dims) {
   b.k = reinterpret_cast<std::int8_t*>(take(heads * rows_p * head_dim));
   b.k_scale = reinterpret_cast<float2*>(take(heads * rows_p * 8));
   b.v_scale = reinterpret_cast<float*>(take(heads * head_dim * 4));
+  const std::size_t split_begin = used;
   b.pool_mean = reinterpret_cast<float*>(take(heads * padded * head_dim * 4));
   b.k_mean = reinterpret_cast<float*>(take(heads * head_dim * 4));
   b.pool_k = reinterpret_cast<std::int8_t*>(take(heads * padded * head_dim));
@@ -85,6 +86,8 @@ Buffers carve(void* workspace, const Dims& dims) {
   b.centroid_scale = reinterpret_cast<float*>(take(heads * tiles * 4));
   b.centroid_mean = reinterpret_cast<float*>(take(heads * padded * head_dim * 4));
   b.anchor = reinterpret_cast<float*>(take(heads * head_dim * 4));
+  b.split_scratch = reinterpret_cast<std::byte*>(b.pool_mean);
+  b.split_scratch_bytes = used - split_begin;
   b.summary_k = reinterpret_cast<std::int8_t*>(take(heads * padded * head_dim));
   b.summary_scale = reinterpret_cast<float2*>(take(heads * padded * 8));
   b.summary_v = reinterpret_cast<std::int8_t*>(take(heads * head_dim * padded));

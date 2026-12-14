@@ -6,18 +6,21 @@
 
 ---
 
-## 核心特性
+## 核心特性（v2.0）
 
-- **零侵入挂载**：通过 ComfyUI 标准 `transformer_options["optimized_attention_override"]` 挂钩，随时开关，不改动主仓库代码。
-- **开箱自包含编译**：仓库内置完整 ROCm 兼容头与 Spark 内核源码，无外部源码依赖，一条 `bash build.sh` 同时编译 `gfx1201` + `gfx1100` 双架构单产物。
+- **零侵入挂载**：通过 ComfyUI 标准 `transformer_options["optimized_attention_override"]` 挂钩，随时开关，不改动主仓库代码，兼容 `torch.inference_mode()` 与动态显存（`aimdo`）。
+- **开箱自包含编译（原生适配 ROCm 6.4 / 7.x / 10.2.0）**：仓库内置完整 ROCm 兼容头与 Spark v2 内核源码，无外部源码依赖。`build.sh` 自动识别当前 Python 环境内置的 `_rocm_sdk_core`（ROCm 10.2.0 wheel）或系统 `/opt/rocm`，一条 `bash build.sh` 同时编译 `gfx1201` + `gfx1100` 双架构单产物。
 - **跨模型通用 + `MiniMax-H3` 专项对齐**：
-  - 自动识别 `MiniMax-H3` 的 `PackedLayout`，仅对视频段（`video`）走稀疏路由，将文本、音频、参考图、首尾帧条件完整留在全稠密尾段，保证音画同步与参考一致性；
+  - 自动识别 `MiniMax-H3` 的 `PackedLayout`，以紧凑区间元组切出视频段（`video`）走稀疏路由，将文本、音频、参考图、首尾帧条件完整留在全稠密尾段，保证音画同步与参考一致性；
   - 同样适用于任意 `head_dim = 128`、无外部 mask 的 BF16/FP16 自注意力 DiT 模型（如 `Wan`、`LTX` 等）。不满足条件时自动零开销回退至 ComfyUI 原生注意力。
-- **零常驻显存开销**：计算工作区通过 PyTorch 显存池按需申请、随用随还；跨步复用的重排置换表（`reblock`）缓存在主机内存，常驻显存占用 `0 MiB`。
-- **RDNA4 / RDNA3 原生深度优化**：
-  - 消除 RDNA4 上 `__syncthreads()` 诱发的 `global_inv scope:SCOPE_SE` L1 缓存清空问题，只读 tile 循环改用精确 LDS 屏障 `s_wait_dscnt + s_barrier`；
-  - LDS 行距 `+16B` 对齐实现双架构读写零体冲突（`0 bank conflict`）；
-  - 使用 `__ocml_native_exp2_f32` 与硬件 `__builtin_amdgcn_cvt_pk_u8_f32` 打包指令，零寄存器溢出（`0 spill`），10 轮连续运行逐比特确定性一致（`max_diff = 0.0`）。
+- **零同步宿主层 + 智能双模置换表缓存（`perm_cache_mode`）**：
+  - 宿主步数解析在每步仅于 `block 0` 同步一次标量（每步同步次数从 `100` 次压至 `1` 次），布局解析缓存至 `< 2 μs`；
+  - 支持 `auto`（显存宽裕时零拷贝驻留 GPU、紧凑时自动退回锁页内存异步 DMA）、`pinned_cpu`（严格 `0 MiB` 常驻显存）与 `gpu` 三种模式；最后一步用完即逐层回收，VAE 解码前 `0 MiB` 残留。
+- **RDNA4 / RDNA3 极限汇编级优化（v2.0 内核）**：
+  - **原生 `FP8-PV WMMA`（`gfx1201`）**：`summarize` 硬件 `__builtin_amdgcn_cvt_pk_fp8_f32` 直写 OCP `E4M3FN`，`exact` 走原生 `__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12` 直接累加至 FP32 寄存器，消除 128 条 `v_cvt_f32_i32` + 64 条 `v_add_f32`；
+  - **原生 `v_wmma` 重排投影（`reblock`）**：替换模拟矩阵乘，寄存器溢出从 `141` 压至 `0`（`vgpr=122/129, priv=0`），`reblock` 耗时直降 `31%`；
+  - **RDNA3（`gfx1100`）减压优化**：单路 QK/PV 将寄存器溢出从 `59` 压至 `2`；
+  - 消除 RDNA4 上 `__syncthreads()` 诱发的 `global_inv scope:SCOPE_SE` L1 清空，采用精确 LDS 屏障 `s_wait_dscnt + s_barrier`、LDS 行距零体冲突对齐、批处理 `exp2` 与 1 周期 `v_max_num_f32`，GPU/锁页复用与多次运行均逐比特确定性一致（`max_diff = 0.0`）。
 
 ---
 
@@ -108,14 +111,15 @@ BasicGuider / KSampler / SamplerCustomAdvanced
 | `warmup_steps` | `1` | 前 N 个去噪步走原生全稠密高精度注意力稳住构图与主体，后续步切入 Spark 稀疏加速。<br>• 4~6 步蒸馏模型（Turbo / Pika Flex 等）：推荐 `1`<br>• 20~50 步原版模型：推荐 `2` 或 `3` |
 | `topk` | `0.20` | 每个查询块保留的关键稀疏块比例（范围 `0.05 ~ 0.80`）。<br>• `0.20`：仅算 20% 关键块，画质几乎无损且提速显著（推荐默认）<br>• `0.25 ~ 0.30`：更保守的高保真档<br>• `0.15`：极限提速档 |
 | `min_seq_len` | `8192` | 序列总 token 数低于该阈值时自动走原生全稠密注意力，避免短序列（如小图或短视频）引入路由固定开销。 |
-| `reuse_reblock` | `True` | 开启后，首个稀疏步将每层、每 CFG 分支的重排置换表缓存到主机内存（`0 MiB` 显存），后续稀疏步直接复用免重排，进一步提速且结果逐比特一致。 |
+| `reuse_reblock` | `True` | 开启后，首个稀疏步缓存每层、每 CFG 分支的重排置换表，后续稀疏步直接复用免重排，最后一步用完自动回收，结果逐比特一致。 |
+| `perm_cache_mode`（可选） | `"auto"` | 置换表缓存策略：`auto`（显存余量 `≥ 3 GiB` 时零拷贝驻留 GPU，否则自动退回锁页内存异步 DMA）、`pinned_cpu`（严格 `0 MiB` 常驻显存）、`gpu`（强制零拷贝驻留 GPU）。兼容旧工作流 JSON（不传时默认 `auto`）。 |
 
 #### 日志确认命中
 
 工作流进入第 `warmup_steps` 步后，ComfyUI 控制台会打印类似日志确认插件已生效：
 
 ```text
-ComfyUI-ROCm-Spark 首次命中稀疏注意力: seq=32800, video_tokens=30592, heads=56, grid_3d=(7, 34, 60), topk=0.20, step=1, warmup=1, reuse_reblock=True
+ComfyUI-ROCm-Spark v2 首次命中稀疏注意力: seq=73476, video_tokens=72576, heads=56, grid_3d=(72, 24, 42), topk=0.20, step=1/4, warmup=1, reuse=True, perm=GPU(零拷贝)
 ```
 
 ---
@@ -172,27 +176,26 @@ python3 bench_comfy_ab.py \
 
 ---
 
-## 真卡实测数据参考
+## 真卡实测数据参考（v2.0，ROCm 10.2.0）
 
-以下为 Linux + ROCm 环境下，在 `AMD Radeon AI PRO R9700 (32 GiB, gfx1201)` 与 `AMD Radeon RX 7900 XTX (24 GiB, gfx1100)` 上的实测对照（全组内核 GPU 页错增量为 `0`）：
+以下为 Linux + `ROCm 10.2.0` 环境下，在 `AMD Radeon AI PRO R9700 (32 GiB, gfx1201)` 与 `AMD Radeon RX 7900 XTX (24 GiB, gfx1100)` 上的实测对照（全组内核 GPU 页错增量为 `0`）：
 
-### 1. 1080P 规模单算子测速（`N = 32,800, H = 56, D = 128, topk = 0.20`）
+### 1. 长序列单算子测速（`N = 70,784, H = 28, D = 128, topk = 0.20`，对应 10 秒 768P 规模）
 
-| 显卡（架构） | PyTorch SDPA | `comfy_kitchen` INT8 | ROCm-Spark（首步重排） | ROCm-Spark（复用重排） | 相对 INT8 注意力提速 | 余弦精度 / 10 轮确定性 |
+| 显卡（架构） | PyTorch SDPA | ROCm-Spark v2（首步重排） | ROCm-Spark v2（GPU 复用） | ROCm-Spark v2（PinnedCPU 异步 DMA） | 相对 SDPA 提速 | 余弦精度 / 复用一致性 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Radeon AI PRO R9700** (`gfx1201`) | `437.1 ms` | `183.1 ms` | **`118.4 ms`** | **`99.8 ms`** | **`1.84×`** | `cos = 0.9914`, `max_diff = 0` |
-| **RX 7900 XTX** (`gfx1100`) | `455.1 ms` | `355.2 ms` | **`161.4 ms`** | **`144.8 ms`** | **`2.45×`** | `cos = 0.9898`, `max_diff = 0` |
+| **Radeon AI PRO R9700** (`gfx1201`) | `871.0 ms` | **`176.6 ms`** | **`161.6 ms`** | **`162.6 ms`** | **`5.39×`** | `cos = 0.9908`, `max_diff = 0` |
+| **RX 7900 XTX** (`gfx1100`) | — | **`247.3 ms`** | **`234.2 ms`** | **`235.2 ms`** | — | `cos = 0.9898`, `max_diff = 0` |
 
-### 2. ComfyUI `MiniMax-H3` 端到端出片 A/B（`49` 帧，`warmup_steps = 1, topk = 0.20, reuse_reblock = True`）
+### 2. ComfyUI `MiniMax-H3` 端到端出片 A/B（`fused` 4 步，同一提示词同种子，`PF_DELTA = 0`）
 
-| 显卡 | 测试场景（步数） | 原生 INT8 注意力 | 开启 ROCm-Spark | 端到端提速 | 峰值显存 |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| **R9700** (`gfx1201`) | 1080P（4 步） | `97.41 s` | **`76.96 s`** | **`1.27×`** | `28.33 GiB` |
-| **R9700** (`gfx1201`) | 2K（4 步） | `210.07 s` | **`152.26 s`** | **`1.38×`** | `27.97 GiB` |
-| **R9700** (`gfx1201`) | 1080P（6 步） | `131.74 s` | **`101.04 s`** | **`1.30×`** | `28.27 GiB` |
-| **RX 7900 XTX** (`gfx1100`) | 1080P（4 步） | `173.54 s` | **`126.42 s`** | **`1.37×`** | `20.13 GiB` |
-| **RX 7900 XTX** (`gfx1100`) | 2K（4 步） | `398.54 s` | **`258.57 s`** | **`1.54×`** | `22.91 GiB` |
-| **RX 7900 XTX** (`gfx1100`) | 1080P（6 步） | `257.93 s` | **`171.97 s`** | **`1.50×`** | `20.06 GiB` |
+| 显卡 | 测试场景 | 原生全稠密 SDPA | ROCm-Spark v2（`warmup=1, topk=0.20`） | ROCm-Spark v2（`warmup=0, topk=0.20`） | 端到端提速 | 峰值显存 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **R9700** (`gfx1201`) | `1344×768`, `241` 帧（10s） | `361.72 s` | **`190.62 s`**（构图几乎逐像素复刻稠密真值） | **`154.62 s`** | **`1.90×` / `2.34×`** | `28.32 GiB` |
+| **R9700** (`gfx1201`) | `1920×1088`, `121` 帧（5s） | — | — | **`159.10 s`** | — | `28.31 GiB` |
+| **RX 7900 XTX** (`gfx1100`) | `1920×1088`, `49` 帧 | `173.54 s` | `129.13 s`（冷启 `--cache-none`） | **`106.58 s`** | **`1.34×` / `1.63×`** | `22.40 GiB` |
+
+> **与 `Sol-Attn (tau=1.6, start=0.0)` 选型参考**：`10s 768p` 下 `Sol-Attn` 仅留约 5% 块可达 `136.59 s`，但首步极高稀疏度会使景别构图相对全稠密真值发生明显漂移；`ROCm-Spark v2`（`topk=0.20` 保留 20% 关键块）在 `warmup=1` 下几乎逐像素忠实复刻全稠密构图（`190.62 s`），`warmup=0` 下兼具 `154.62 s`（`2.34×`）高吞吐与高构图保真，且在 `7900 XTX` 上开箱可用。
 
 ---
 

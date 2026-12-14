@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import ctypes
-import os
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 
 _LIB: Optional[ctypes.CDLL] = None
 _LIB_LOAD_ERR: Optional[str] = None
-_ORDER_CACHE: dict[Tuple[int, int, int, int, tuple], Tuple[torch.Tensor, torch.Tensor]] = {}
+_ORDER_CACHE: dict[tuple, Tuple[torch.Tensor, torch.Tensor, int]] = {}
+
+# 自动 GPU 缓存阈值：仅在剩余显存充足时将 perm 驻留 GPU，确保绝不挤占 VAE 或触发 OOM
+_AUTO_GPU_MIN_FREE_BYTES = int(3.0 * (1024**3))
+_AUTO_GPU_MAX_CACHE_BYTES = int(1.0 * (1024**3))
 
 
 def _load_lib() -> ctypes.CDLL:
@@ -72,47 +75,94 @@ def is_available() -> bool:
         return False
 
 
+def _ranges_from_indices(indices: Sequence[int]) -> Tuple[Tuple[int, int], ...]:
+    """将有序索引列表压缩为紧凑区间元组，加速缓存签名与 GPU 向量化构建。"""
+    if not indices:
+        return ()
+    ranges: list[Tuple[int, int]] = []
+    start = prev = int(indices[0])
+    for idx in indices[1:]:
+        v = int(idx)
+        if v == prev + 1:
+            prev = v
+        else:
+            ranges.append((start, prev + 1))
+            start = prev = v
+    ranges.append((start, prev + 1))
+    return tuple(ranges)
+
+
 def _build_order_and_samples(
     rows: int,
     heads: int,
-    video_row_indices: Optional[list[int]],
+    video_row_ranges: Optional[Tuple[Tuple[int, int], ...]],
+    video_row_indices: Optional[Sequence[int]],
     grid_3d: Optional[Tuple[int, int, int]],
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, int]:
-    """构建并缓存 [heads, rows] int32 order 表与 [video_tokens // 64] int32 Hilbert 采样表。"""
-    lib = _load_lib()
-    if video_row_indices is not None:
+    """构建并缓存 [heads, rows] int32 order 表与 [video_tokens // 64] int32 Hilbert 采样表。
+
+    相比 v1：直接以轻量区间元组做缓存键并用纯 GPU 向量化构造 order，
+    彻底消除每层 7 万元素的 Python list/set 构造成本（查表耗时 < 2 微秒）。
+    """
+    dev_idx = device.index if device.index is not None else 0
+
+    if video_row_ranges is not None:
+        raw_len = sum(stop - start for start, stop in video_row_ranges)
+        video_tokens = (raw_len // 64) * 64
+        sig = (dev_idx, rows, heads, video_tokens, "ranges", video_row_ranges, grid_3d)
+    elif video_row_indices is not None:
         v_raw = len(video_row_indices)
-        # 对齐至 64 整块（余数归入全稠密尾段，避免零散小块）
         video_tokens = (v_raw // 64) * 64
-        sparse_idx = video_row_indices[:video_tokens]
-        sparse_set = set(sparse_idx)
-        dense_idx = [i for i in range(rows) if i not in sparse_set]
-        order_1d = sparse_idx + dense_idx
-        sig = (
-            device.index or 0,
-            rows,
-            heads,
-            video_tokens,
-            (sparse_idx[0], sparse_idx[-1], grid_3d),
-        )
+        # 仅在首次构造时检查连续性，命中缓存后零开销
+        first_v = int(video_row_indices[0]) if v_raw > 0 else -1
+        last_v = int(video_row_indices[video_tokens - 1]) if video_tokens > 0 else -1
+        is_contig = video_tokens > 0 and (last_v - first_v + 1 == video_tokens)
+        if is_contig:
+            sig = (dev_idx, rows, heads, video_tokens, "ranges", ((first_v, last_v + 1),), grid_3d)
+            video_row_ranges = ((first_v, last_v + 1),)
+        else:
+            sig = (dev_idx, rows, heads, video_tokens, "idx", first_v, last_v, v_raw, grid_3d)
     else:
         video_tokens = (rows // 64) * 64
-        order_1d = None
-        sig = (device.index or 0, rows, heads, video_tokens, ("linear", grid_3d))
+        sig = (dev_idx, rows, heads, video_tokens, "linear", grid_3d)
 
     cached = _ORDER_CACHE.get(sig)
     if cached is not None:
-        return cached[0], cached[1], video_tokens
+        return cached
 
-    # 控制缓存上限，防止不同分辨率无限堆积
-    if len(_ORDER_CACHE) > 8:
+    if len(_ORDER_CACHE) >= 8:
         _ORDER_CACHE.clear()
 
-    if order_1d is not None:
-        row_t = torch.tensor(order_1d, dtype=torch.int32, device=device)
+    lib = _load_lib()
+
+    if video_row_ranges is not None:
+        # 裁剪到 64 整块对齐的 video_tokens，余数和其它段全部归入全稠密尾段
+        sparse_parts: list[torch.Tensor] = []
+        dense_parts: list[torch.Tensor] = []
+        rem = video_tokens
+        cursor = 0
+        for start, stop in video_row_ranges:
+            if start > cursor:
+                dense_parts.append(torch.arange(cursor, start, dtype=torch.int32, device=device))
+            take = min(rem, stop - start)
+            if take > 0:
+                sparse_parts.append(torch.arange(start, start + take, dtype=torch.int32, device=device))
+                rem -= take
+            if start + take < stop:
+                dense_parts.append(torch.arange(start + take, stop, dtype=torch.int32, device=device))
+            cursor = max(cursor, stop)
+        if cursor < rows:
+            dense_parts.append(torch.arange(cursor, rows, dtype=torch.int32, device=device))
+        row_t = torch.cat(sparse_parts + dense_parts, dim=0)
+    elif video_row_indices is not None:
+        sparse_idx = [int(x) for x in video_row_indices[:video_tokens]]
+        sparse_set = set(sparse_idx)
+        dense_idx = [i for i in range(rows) if i not in sparse_set]
+        row_t = torch.tensor(sparse_idx + dense_idx, dtype=torch.int32, device=device)
     else:
         row_t = torch.arange(rows, dtype=torch.int32, device=device)
+
     order_gpu = row_t.unsqueeze(0).expand(heads, rows).contiguous()
 
     n_tiles = video_tokens // 64
@@ -126,14 +176,35 @@ def _build_order_and_samples(
     if rc != n_tiles:
         err = lib.rocm_spark_last_error().decode("utf-8", errors="ignore")
         raise RuntimeError(f"rocm_spark_hilbert_samples failed (rc={rc}): {err}")
-    samples_gpu = samples_cpu.to(device=device)
+    samples_gpu = samples_cpu.to(device=device, non_blocking=False)
 
-    _ORDER_CACHE[sig] = (order_gpu, samples_gpu)
-    return order_gpu, samples_gpu, video_tokens
+    res = (order_gpu, samples_gpu, video_tokens)
+    _ORDER_CACHE[sig] = res
+    return res
 
 
 def clear_caches() -> None:
     _ORDER_CACHE.clear()
+
+
+def _should_store_perm_on_gpu(
+    device: torch.device,
+    perm_bytes: int,
+    perm_cache_mode: str,
+    gpu_cached_bytes: int,
+) -> bool:
+    if perm_cache_mode == "gpu":
+        return True
+    if perm_cache_mode == "pinned_cpu":
+        return False
+    # auto 模式：余量充足（>= 3 GiB）且缓存总量 < 1 GiB 时零拷贝驻留 GPU，否则自动退回锁页主机异步 DMA
+    if gpu_cached_bytes + perm_bytes > _AUTO_GPU_MAX_CACHE_BYTES:
+        return False
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        return free_bytes >= _AUTO_GPU_MIN_FREE_BYTES + perm_bytes
+    except Exception:
+        return False
 
 
 def spark_attention_bf16(
@@ -141,27 +212,32 @@ def spark_attention_bf16(
     k: torch.Tensor,
     v: torch.Tensor,
     topk: float = 0.20,
-    video_row_indices: Optional[list[int]] = None,
+    video_row_indices: Optional[Sequence[int]] = None,
     grid_3d: Optional[Tuple[int, int, int]] = None,
     cached_perm_cpu: Optional[torch.Tensor] = None,
+    *,
+    video_row_ranges: Optional[Tuple[Tuple[int, int], ...]] = None,
+    perm_cache_mode: str = "auto",
+    gpu_cached_bytes: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """在 ROCm (gfx1201/gfx1100) 上执行零拷贝原生 v_wmma Spark 稀疏注意力。
+    """在 ROCm (gfx1201/gfx1100) 上执行零拷贝原生 v_wmma Spark 稀疏注意力（v2 极速版）。
 
     参数：
-        q, k, v: 形状 [B, H, N, 128] 的 BF16 GPU 张量（支持任意外层步距，只要最后一维连续且三者步距相同）。
+        q, k, v: 形状 [B, H, N, 128] 的 BF16 GPU 张量（支持交错 QKV 非连续视图零拷贝直传）。
         topk: 稀疏路由保留的块比例 (0, 1)，典型值 0.20。
-        video_row_indices: 若给定（如 MiniMax-H3 视频段），这些行走 Spark 稀疏路由，其余行（文本/音频/参考）走全稠密。
+        video_row_indices / video_row_ranges: 若给定，这些行走 Spark 稀疏路由，其余行（文本/音频/参考）走全稠密。
         grid_3d: 视频 3D 网格 (T, H_patch, W_patch)，用于 3D Hilbert 曲线采样。
-        cached_perm_cpu: 若提供，则直接复用该 [B, H, video_tokens] int32 置换表跳过 reblock。
+        cached_perm_cpu: 已缓存的 [B, H, video_tokens] int32 置换表（支持 GPU 零拷贝或锁页主机异步 DMA）。
+        perm_cache_mode: "auto"（显存宽裕时驻留 GPU 零拷贝，紧凑时自动锁页主机异步 DMA）/ "pinned_cpu" / "gpu"。
+        gpu_cached_bytes: 调用方当前已驻留 GPU 的置换表总字节数，用于 auto 模式限额控制。
     返回：
-        (out, perm_cpu_or_gpu): out 形状为 [B, N, H * 128]（BF16），可直接送入 out_proj。
+        (out, perm_cached): out 形状为 [B, N, H * 128]（BF16），可直接送入 out_proj。
     """
     lib = _load_lib()
     assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4
     bsz, heads, rows, head_dim = q.shape
     assert head_dim == 128, f"ROCm Spark 仅支持 head_dim=128，当前为 {head_dim}"
 
-    # 统一 BF16 与步距检查（MiniMax-H3 的交错 QKV 视图天然满足，零拷贝）
     if q.dtype != torch.bfloat16:
         q = q.to(torch.bfloat16)
     if k.dtype != torch.bfloat16:
@@ -185,7 +261,7 @@ def spark_attention_bf16(
     device = q.device
 
     order_gpu, samples_gpu, video_tokens = _build_order_and_samples(
-        rows, heads, video_row_indices, grid_3d, device
+        rows, heads, video_row_ranges, video_row_indices, grid_3d, device
     )
     if video_tokens < 128:
         raise ValueError(f"video_tokens={video_tokens} 过小，至少需要 128（2 个 64-token 块）")
@@ -195,14 +271,29 @@ def spark_attention_bf16(
         err = lib.rocm_spark_last_error().decode("utf-8", errors="ignore")
         raise RuntimeError(f"rocm_spark_workspace_bytes failed: {err}")
 
-    # 走 PyTorch 显存池分配，用完自动归还、/free 时 100% 释放
     workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=device)
     out = torch.empty((bsz, rows, heads * head_dim), dtype=torch.bfloat16, device=device)
     stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
 
     reuse = cached_perm_cpu is not None and tuple(cached_perm_cpu.shape) == (bsz, heads, video_tokens)
-    perm_gpu = torch.empty((heads, video_tokens), dtype=torch.int32, device=device)
-    new_perms = None if reuse else torch.empty((bsz, heads, video_tokens), dtype=torch.int32, device="cpu")
+    perm_bytes = bsz * heads * video_tokens * 4
+
+    if reuse:
+        cached_on_gpu = cached_perm_cpu.is_cuda and cached_perm_cpu.device == device and cached_perm_cpu.is_contiguous()
+        perm_gpu = None if cached_on_gpu else torch.empty((heads, video_tokens), dtype=torch.int32, device=device)
+        new_perms = cached_perm_cpu
+    else:
+        store_gpu = _should_store_perm_on_gpu(device, perm_bytes, perm_cache_mode, gpu_cached_bytes)
+        if store_gpu:
+            new_perms = torch.empty((bsz, heads, video_tokens), dtype=torch.int32, device=device)
+            perm_gpu = None
+        else:
+            perm_gpu = torch.empty((heads, video_tokens), dtype=torch.int32, device=device)
+            try:
+                new_perms = torch.empty((bsz, heads, video_tokens), dtype=torch.int32, device="cpu", pin_memory=True)
+            except Exception:
+                new_perms = torch.empty((bsz, heads, video_tokens), dtype=torch.int32, device="cpu")
+        cached_on_gpu = store_gpu
 
     for b in range(bsz):
         qb = q[b]
@@ -210,7 +301,15 @@ def spark_attention_bf16(
         vb = v[b]
         ob = out[b]
         if reuse:
-            perm_gpu.copy_(cached_perm_cpu[b], non_blocking=False)
+            if cached_on_gpu:
+                cur_perm = cached_perm_cpu[b]
+            else:
+                # 锁页主机内存走异步 H2D DMA，零主机同步停顿
+                perm_gpu.copy_(cached_perm_cpu[b], non_blocking=cached_perm_cpu.is_pinned())
+                cur_perm = perm_gpu
+        else:
+            cur_perm = new_perms[b] if cached_on_gpu else perm_gpu
+
         rc = lib.rocm_spark_attend(
             qb.data_ptr(),
             kb.data_ptr(),
@@ -223,7 +322,7 @@ def spark_attention_bf16(
             float(topk),
             order_gpu.data_ptr(),
             samples_gpu.data_ptr(),
-            perm_gpu.data_ptr(),
+            cur_perm.data_ptr(),
             1 if reuse else 0,
             workspace.data_ptr(),
             ws_bytes,
@@ -233,7 +332,9 @@ def spark_attention_bf16(
         if rc != 0:
             err = lib.rocm_spark_last_error().decode("utf-8", errors="ignore")
             raise RuntimeError(f"rocm_spark_attend failed (rc={rc}): {err}")
-        if not reuse:
-            new_perms[b].copy_(perm_gpu, non_blocking=False)
 
-    return out, (cached_perm_cpu if reuse else new_perms)
+        if not reuse and not cached_on_gpu:
+            # 锁页主机内存异步 D2H 回写，流序内存池保障释放前完成 DMA，零 GPU 排空停顿
+            new_perms[b].copy_(cur_perm, non_blocking=new_perms.is_pinned())
+
+    return out, new_perms

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/attn/phases.h"
+#include "kernels/common/l2.cuh"
 
 #include <cuda_bf16.h>
 
@@ -88,20 +89,22 @@ __device__ __forceinline__ void apply_norm_rope(float (&x)[4], const __nv_bfloat
   }
 
   const uint4* t = reinterpret_cast<const uint4*>(rope + e * 192LL + 16 * (lane % 12));
-  const uint4 t0 = t[0], t1 = t[1];
-  const uint32_t words[8] = {t0.x, t0.y, t0.z, t0.w, t1.x, t1.y, t1.z, t1.w};
   const bool is_low = lane < 12;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint32_t row = is_low ? words[2 * i] : words[2 * i + 1];
+  auto apply_pair = [&](uint32_t row, int i) {
     const float a = __uint_as_float(row << 16), b = __uint_as_float(row & 0xffff0000u);
     x[i] = is_low ? a * n[i] + b * m[i] : a * m[i] + b * n[i];
-  }
+  };
+  const uint4 t0 = t[0];
+  apply_pair(is_low ? t0.x : t0.y, 0);
+  apply_pair(is_low ? t0.z : t0.w, 1);
+  const uint4 t1 = t[1];
+  apply_pair(is_low ? t1.x : t1.y, 2);
+  apply_pair(is_low ? t1.z : t1.w, 3);
 }
 
 __device__ __forceinline__ void load_head_row(const __nv_bfloat16* base, const __nv_bfloat16* norm, const Source& src,
                                               int e, int h, int lane, float (&x)[4]) {
-  unpack_bf16x4(*reinterpret_cast<const uint2*>(base + e * src.row_stride + h * src.head_stride + 4 * lane), x);
+  unpack_bf16x4(l2::load_u32x2_cs(base + e * src.row_stride + h * src.head_stride + 4 * lane), x);
   if (src.input != Input::qkv || (src.reuse_tail && e >= src.queries)) return;
   apply_norm_rope(x, norm, src.rope, src.eps, e, lane);
 }

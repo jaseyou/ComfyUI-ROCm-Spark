@@ -3,6 +3,7 @@
 
 using __nv_bfloat16 = __hip_bfloat16;
 using __nv_bfloat162 = __hip_bfloat162;
+using __nv_bfloat16_raw = __hip_bfloat16_raw;
 using nv_bfloat16 = __hip_bfloat16;
 using nv_bfloat162 = __hip_bfloat162;
 

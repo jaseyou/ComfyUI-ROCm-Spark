@@ -17,7 +17,8 @@ template <bool is_qkv>
 __global__ void __launch_bounds__(gather_threads)
     reduce_kv(const Source src, float* pool_mean, float* v_scale, int rows, int padded,
               const std::int32_t* key_permutation, const std::int32_t* order, int video_tokens) {
-  const int n = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+  const int h = blockIdx.x, n = blockIdx.y, tid = threadIdx.x;
+  h3::kernels::pdl_wait();
   const int t0 = n * tile, len = min(tile, rows - t0);
   if constexpr (!is_qkv) {
     if (tid >= head_dim) return;
@@ -28,7 +29,8 @@ __global__ void __launch_bounds__(gather_threads)
       peak = fmaxf(peak, fabsf(__bfloat162float(src.v[e * src.row_stride + h * src.head_stride + tid])));
     }
     pool_mean[(std::size_t(h) * padded + n) * head_dim + tid] = sum / static_cast<float>(len);
-    atomicMax(reinterpret_cast<unsigned int*>(&v_scale[h * head_dim + tid]), __float_as_uint(peak));
+    if (peak > v_scale[h * head_dim + tid])
+      atomicMax(reinterpret_cast<unsigned int*>(&v_scale[h * head_dim + tid]), __float_as_uint(peak));
   } else {
     __shared__ __align__(16) __nv_bfloat16 staged_k[tile * head_dim];
     __shared__ float v_peak[4][head_dim];
@@ -40,7 +42,7 @@ __global__ void __launch_bounds__(gather_threads)
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       *reinterpret_cast<uint2*>(staged_k + i * head_dim + 4 * lane) = pack_bf16x4(x);
       float v[4];
-      unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane), v);
+      unpack_bf16x4(l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane), v);
 #pragma unroll
       for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
     }
@@ -60,9 +62,11 @@ __global__ void __launch_bounds__(gather_threads)
       for (int i = 0; i < len; ++i) sum += __bfloat162float(staged_k[i * head_dim + tid]);
       pool_mean[(std::size_t(h) * padded + n) * head_dim + tid] = sum / static_cast<float>(len);
       const float peak = fmaxf(fmaxf(v_peak[0][tid], v_peak[1][tid]), fmaxf(v_peak[2][tid], v_peak[3][tid]));
-      atomicMax(reinterpret_cast<unsigned int*>(&v_scale[h * head_dim + tid]), __float_as_uint(peak));
+      if (peak > v_scale[h * head_dim + tid])
+        atomicMax(reinterpret_cast<unsigned int*>(&v_scale[h * head_dim + tid]), __float_as_uint(peak));
     }
   }
+  h3::kernels::pdl_launch_dependents();
 }
 
 template <bool is_qkv>
@@ -71,7 +75,7 @@ __global__ void __launch_bounds__(gather_threads)
                int rows, int queries, int padded, int video_tokens) {
   __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
   __shared__ __align__(16) float scratch[head_dim];
-  const int qb = blockIdx.x, h = blockIdx.y;
+  const int h = blockIdx.x, qb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = qb * tile, len = min(tile, rows - t0);
   for (int t = warp; t < len; t += gather_warps) {
@@ -84,7 +88,7 @@ __global__ void __launch_bounds__(gather_threads)
       unpack_bf16x4(packed, x);
     } else {
       if (e < queries) {
-        packed = *reinterpret_cast<const uint2*>(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+        packed = l2::load_u32x2_cs(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
         unpack_bf16x4(packed, x);
       } else {
         packed = make_uint2(0u, 0u);
@@ -97,26 +101,30 @@ __global__ void __launch_bounds__(gather_threads)
     const float scale = fmaxf(a / 127.0f, 1e-8f);
     if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
     const float inv = 1.f / scale;
-    *reinterpret_cast<uint32_t*>(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane)) =
-        pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv);
+    l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
+                     pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
   }
   __syncthreads();
-  store_tile_centroid(staged, scratch, len, tid, h, qb, gridDim.x, padded, b);
+  store_tile_centroid(staged, scratch, len, tid, h, qb, gridDim.y, padded, b);
+  h3::kernels::pdl_launch_dependents();
 }
 
 __global__ void reduce_pool_and_anchor(const float* pool_mean, const float* centroid_mean, float* k_mean, float* v_scale,
                                        float* anchor, int tiles, int video_tokens, int padded) {
+  h3::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   for (int n = 0; n < tiles; ++n) ksum += pool_mean[(std::size_t(h) * padded + n) * head_dim + d];
   k_mean[h * head_dim + d] = ksum / static_cast<float>(tiles);
   v_scale[h * head_dim + d] = fmaxf(v_scale[h * head_dim + d] / 127.0f, 1e-8f);
   reduce_anchor(centroid_mean, anchor, h, d, video_tokens, padded);
+  h3::kernels::pdl_launch_dependents();
 }
 
 __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::int8_t* pool_k, float* pool_scale, int tiles,
                               int padded) {
   __shared__ float scratch[head_dim];
+  h3::kernels::pdl_wait();
   const int n = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
   const std::size_t o = (std::size_t(h) * padded + n) * head_dim + d;
   const bool is_live = n < tiles;
@@ -124,6 +132,7 @@ __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::
   const float scale = fmaxf(max_of_block(fabsf(x), scratch) / 127.0f, 1e-12f);
   if (d == 0) pool_scale[std::size_t(h) * padded + n] = is_live ? scale : 0.f;
   pool_k[(std::size_t(h) * padded + n) * head_dim + permute_dim(d)] = is_live ? to_int8(x, 1.f / scale) : std::int8_t(0);
+  h3::kernels::pdl_launch_dependents();
 }
 
 template <bool is_qkv>
@@ -134,8 +143,9 @@ __global__ void __launch_bounds__(gather_threads)
   __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
   __shared__ float v_peak[4][head_dim];
   __shared__ __align__(16) float scratch[head_dim];
+  h3::kernels::pdl_wait();
 
-  const int qb = blockIdx.x, h = blockIdx.y;
+  const int h = blockIdx.x, qb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = qb * tile, len = min(tile, rows - t0);
   const bool do_k = (k_stride <= 1) || (qb % k_stride == 0);
@@ -152,7 +162,7 @@ __global__ void __launch_bounds__(gather_threads)
       unpack_bf16x4(packed, x);
     } else {
       packed = (e < queries)
-                   ? *reinterpret_cast<const uint2*>(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane)
+                   ? l2::load_u32x2_cs(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane)
                    : make_uint2(0u, 0u);
       unpack_bf16x4(packed, x);
     }
@@ -164,12 +174,12 @@ __global__ void __launch_bounds__(gather_threads)
     const float scale = fmaxf(a / 127.0f, 1e-8f);
     if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
     const float inv = 1.f / scale;
-    *reinterpret_cast<uint32_t*>(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane)) =
-        pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv);
+    l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
+                     pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
 
     float v[4];
     unpack_bf16x4(
-        *reinterpret_cast<const uint2*>(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane), v);
+        l2::load_u32x2_cs(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane), v);
 #pragma unroll
     for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
 
@@ -180,7 +190,7 @@ __global__ void __launch_bounds__(gather_threads)
         unpack_bf16x4(pack_bf16x4(kx), kx);
       } else {
         unpack_bf16x4(
-            *reinterpret_cast<const uint2*>(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane),
+            l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane),
             kx);
       }
 #pragma unroll
@@ -200,15 +210,18 @@ __global__ void __launch_bounds__(gather_threads)
   __syncthreads();
   if (tid < head_dim) {
     const float peak = fmaxf(fmaxf(v_peak[0][tid], v_peak[1][tid]), fmaxf(v_peak[2][tid], v_peak[3][tid]));
-    atomicMax(reinterpret_cast<unsigned int*>(&b.v_scale[h * head_dim + tid]), __float_as_uint(peak));
+    if (peak > b.v_scale[h * head_dim + tid])
+      atomicMax(reinterpret_cast<unsigned int*>(&b.v_scale[h * head_dim + tid]), __float_as_uint(peak));
   }
 
   if (do_k) reduce_warp8_to_pool(v_peak, ksum, warp, lane, tid, len, h, qb, k_stride, padded, b.pool_mean);
 
   store_tile_centroid(staged, scratch, len, tid, h, qb, tiles, padded, b);
+  h3::kernels::pdl_launch_dependents();
 }
 
 __global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_tokens, int padded, int n_samples) {
+  h3::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   for (int s = 0; s < n_samples; ++s) ksum += b.pool_mean[(std::size_t(h) * padded + s) * head_dim + d];
@@ -216,13 +229,14 @@ __global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_token
   b.v_scale[h * head_dim + d] = fmaxf(b.v_scale[h * head_dim + d] / 127.0f, 1e-8f);
   reduce_anchor(b.centroid_mean, b.anchor, h, d, video_tokens, padded);
   zero_pool_pad(b, h, d, tiles, padded);
+  h3::kernels::pdl_launch_dependents();
 }
 
 }
 
 void quantize(const Source& src, const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* key_permutation,
               const std::int32_t* order, const Buffers& b, cudaStream_t stream) {
-  const dim3 per_tile(dims.tiles, dims.heads);
+  const dim3 per_tile(dims.heads, dims.tiles);
   CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
   if (src.input == Input::qkv) {
     reduce_kv<true><<<per_tile, gather_threads, 0, stream>>>(src, b.pool_mean, b.v_scale, dims.rows, dims.padded,
@@ -252,10 +266,10 @@ void quantize_qkv_fast(const Source& src, const Dims& dims, const std::int32_t* 
   const int k_stride = dims.tiles > k_sample_target ? std::max(1, dims.tiles / k_sample_target) : 1;
   const int n_samples = (dims.tiles + k_stride - 1) / k_stride;
   if (src.input == Input::qkv) {
-    quantize_q_vpeak_samplek_kernel<true><<<dim3(dims.tiles, dims.heads), gather_threads, 0, stream>>>(
+    quantize_q_vpeak_samplek_kernel<true><<<dim3(dims.heads, dims.tiles), gather_threads, 0, stream>>>(
         src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, k_stride);
   } else {
-    quantize_q_vpeak_samplek_kernel<false><<<dim3(dims.tiles, dims.heads), gather_threads, 0, stream>>>(
+    quantize_q_vpeak_samplek_kernel<false><<<dim3(dims.heads, dims.tiles), gather_threads, 0, stream>>>(
         src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, k_stride);
   }
   CUDA_CHECK(cudaGetLastError());

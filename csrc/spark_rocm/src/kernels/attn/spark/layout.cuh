@@ -4,6 +4,8 @@
 #include "kernels/attn/phases.h"
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/spark/buffers.h"
+#include "kernels/common/l2.cuh"
+#include "kernels/common/pdl.cuh"
 
 #include <cstdint>
 
@@ -49,6 +51,17 @@ __device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
 #endif
 }
 
+__device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
+#if __CUDA_ARCH__ >= 890
+  constexpr float s = k_fp8_v_max / 127.0f;
+  return static_cast<std::int8_t>(ptx::pack_e4m3(float(q) * s, 0.f, 0.f, 0.f) & 0xffu);
+#else
+  (void)q;
+  __trap();
+  return 0;
+#endif
+}
+
 __device__ __forceinline__ int map_row(int t, const std::int32_t* permutation, const std::int32_t* order, int rows,
                                        int video_tokens, int head) {
   const int s = t < video_tokens ? permutation[std::size_t(head) * video_tokens + t] : t;
@@ -56,16 +69,14 @@ __device__ __forceinline__ int map_row(int t, const std::int32_t* permutation, c
 }
 
 __device__ __forceinline__ float max_of_block(float x, float* scratch) {
-  const int d = threadIdx.x;
-  scratch[d] = x;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o));
+  if (lane == 0) scratch[warp] = x;
   __syncthreads();
-  for (int w = 64; w; w >>= 1) {
-    if (d < w) scratch[d] = fmaxf(scratch[d], scratch[d + w]);
-    __syncthreads();
-  }
-  const float result = scratch[0];
+  const float out = fmaxf(fmaxf(scratch[0], scratch[1]), fmaxf(scratch[2], scratch[3]));
   __syncthreads();
-  return result;
+  return out;
 }
 
 constexpr int k_chunks = head_dim / 32;
@@ -112,20 +123,28 @@ struct SummaryScratch {
   int e_row[tile];
   float k_mean[head_dim];
   float anchor[head_dim];
-  float reduce[head_dim];
+  float reduce[2 * head_dim];
   float smax, sden, slm;
 };
 
 __device__ __forceinline__ float quantize_row_s8_128(float val, float* reduce, int tid, float min_scale,
                                                      std::int8_t* dst) {
-  if (tid < head_dim) reduce[tid] = fabsf(val);
-  __syncthreads();
-  for (int width = head_dim / 2; width; width >>= 1) {
-    if (tid < width) reduce[tid] = fmaxf(reduce[tid], reduce[tid + width]);
-    __syncthreads();
+  if (tid < head_dim) {
+    float m = fabsf(val);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((tid & 31) == 0) reduce[tid >> 5] = m;
   }
-  const float scale = fmaxf(reduce[0] / 127.0f, min_scale);
-  if (tid < head_dim) dst[permute_dim(tid)] = to_int8(val, 1.f / scale);
+  __syncthreads();
+  const float scale = fmaxf(fmaxf(fmaxf(reduce[0], reduce[1]), fmaxf(reduce[2], reduce[3])) / 127.0f, min_scale);
+  __syncthreads();
+  char* bytes = reinterpret_cast<char*>(reduce);
+  if (tid < head_dim) bytes[permute_dim(tid)] = static_cast<char>(to_int8(val, 1.f / scale));
+  __syncthreads();
+  if (tid < head_dim / 16) {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    l2::st16<l2::Evict::first>(dst + tid * 16, reinterpret_cast<const uint4*>(bytes)[tid], pol);
+  }
   return scale;
 }
 
@@ -145,43 +164,53 @@ __device__ __forceinline__ void summarize_tile_keys(const __nv_bfloat16* bf16, c
   }
   __syncthreads();
   if (tid < 32) {
-    float m = tid < len ? scores[tid] : k_neg;
-    if (tid + 32 < len) m = fmaxf(m, scores[tid + 32]);
+    const float s0 = tid < len ? scores[tid] : k_neg;
+    const float s1 = tid + 32 < len ? scores[tid + 32] : k_neg;
+    float m = fmaxf(s0, s1);
 #pragma unroll
     for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
-    if (tid == 0) smax = m;
-  }
-  __syncthreads();
-  if (tid < len) scores[tid] = exp2f(scores[tid] - smax);
-  __syncthreads();
-  if (tid == 0) {
-    float den = 0.f;
-#pragma unroll 4
-    for (int i = 0; i < len; ++i) den += scores[i];
-    sden = den;
+    const float e0 = tid < len ? exp2f(s0 - m) : 0.f;
+    const float e1 = tid + 32 < len ? exp2f(s1 - m) : 0.f;
+    if (tid < len) scores[tid] = e0;
+    if (tid + 32 < len) scores[tid + 32] = e1;
+    float den = e0 + e1;
+#pragma unroll
+    for (int off = 16; off; off >>= 1) den += __shfl_xor_sync(0xffffffffu, den, off);
+    if (tid == 0) smax = m, sden = den;
   }
   __syncthreads();
 
-  float sk = 0.f;
-  pm_acc = 0.f;
-  sk_bf = __float2bfloat16(0.f);
-  if (tid < head_dim) {
+  const int ch = tid & (head_dim - 1), half = tid >> 7;
+  const int i_beg = half ? 32 : 0;
+  const int i_end = half ? len : min(32, len);
+  float sk = 0.f, pm = 0.f;
 #pragma unroll 4
-    for (int i = 0; i < len; ++i) {
-      const float kf = __bfloat162float(bf16[i * head_dim + tid]);
-      sk = fmaf(scores[i], kf, sk);
-      if constexpr (FusePool) pm_acc += kf;
-    }
-    sk /= sden;
-    sk_bf = __float2bfloat16(sk);
-    reduce[tid] = a_d * sk;
+  for (int i = i_beg; i < i_end; ++i) {
+    const float kf = __bfloat162float(bf16[i * head_dim + ch]);
+    sk = fmaf(scores[i], kf, sk);
+    if constexpr (FusePool) pm += kf;
+  }
+  if (half) {
+    reduce[ch] = sk;
+    if constexpr (FusePool) reduce[head_dim + ch] = pm;
   }
   __syncthreads();
-  for (int width = head_dim / 2; width; width >>= 1) {
-    if (tid < width) reduce[tid] += reduce[tid + width];
-    __syncthreads();
+
+  pm_acc = 0.f;
+  sk_bf = __float2bfloat16(0.f);
+  float prod = 0.f;
+  if (!half) {
+    sk = (sk + reduce[ch]) / sden;
+    if constexpr (FusePool) pm_acc = pm + reduce[head_dim + ch];
+    sk_bf = __float2bfloat16(sk);
+    prod = a_d * sk;
+#pragma unroll
+    for (int off = 16; off; off >>= 1) prod += __shfl_xor_sync(0xffffffffu, prod, off);
   }
-  if (tid == 0) slm = smax + log2f(sden) - reduce[0] * k_scale_log2;
+  __syncthreads();
+  if (!half && lane == 0) reduce[warp] = prod;
+  __syncthreads();
+  if (tid == 0) slm = smax + log2f(sden) - (reduce[0] + reduce[1] + reduce[2] + reduce[3]) * k_scale_log2;
   __syncthreads();
 }
 
@@ -208,28 +237,37 @@ __device__ __forceinline__ void reduce_warp8_to_pool(float (&v_red)[4][head_dim]
 
 __device__ __forceinline__ void store_tile_centroid(const __nv_bfloat16* staged, float* scratch, int len, int tid,
                                                     int h, int qb, int tiles, int padded, const Buffers& b) {
+  const int ch = tid & (head_dim - 1), half = tid >> 7;
+  const int t_beg = half ? 32 : 0;
+  const int t_end = half ? len : min(32, len);
   float c = 0.f;
-  if (tid < head_dim) {
 #pragma unroll 4
-    for (int t = 0; t < len; ++t) c += __bfloat162float(staged[t * head_dim + tid]);
-    c /= static_cast<float>(len);
-    scratch[tid] = fabsf(c);
+  for (int t = t_beg; t < t_end; ++t) c += __bfloat162float(staged[t * head_dim + ch]);
+  if (half) scratch[ch] = c;
+  __syncthreads();
+  float m = 0.f;
+  if (!half) {
+    c = (c + scratch[ch]) / static_cast<float>(len);
+    m = fabsf(c);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
   }
   __syncthreads();
-  for (int w = 64; w; w >>= 1) {
-    if (tid < w) scratch[tid] = fmaxf(scratch[tid], scratch[tid + w]);
-    __syncthreads();
-  }
-  const float cscale = fmaxf(scratch[0] / 127.0f, 1e-8f);
+  if (!half && (tid & 31) == 0) scratch[tid >> 5] = m;
+  __syncthreads();
+  const float cscale = fmaxf(fmaxf(fmaxf(scratch[0], scratch[1]), fmaxf(scratch[2], scratch[3])) / 127.0f, 1e-8f);
   __syncthreads();
   char* bytes = reinterpret_cast<char*>(scratch);
-  if (tid < head_dim) bytes[permute_dim(tid)] = static_cast<char>(to_int8(c, 1.f / cscale));
+  if (!half) bytes[permute_dim(tid)] = static_cast<char>(to_int8(c, 1.f / cscale));
   __syncthreads();
   const std::size_t tile_of_head = std::size_t(h) * tiles + qb;
-  if (tid < head_dim / 16)
-    reinterpret_cast<uint4*>(b.centroid + tile_of_head * head_dim)[tid] = reinterpret_cast<const uint4*>(bytes)[tid];
+  if (tid < head_dim / 16) {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    l2::st16<l2::Evict::first>(b.centroid + tile_of_head * head_dim + tid * 16,
+                               reinterpret_cast<const uint4*>(bytes)[tid], pol);
+  }
   if (tid == 0) b.centroid_scale[tile_of_head] = cscale;
-  if (tid < head_dim) b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + tid] = c;
+  if (!half) b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + tid] = c;
 }
 
 __device__ __forceinline__ int next_summary_group(const std::uint32_t* my_bits, int start, int groups, int tiles,

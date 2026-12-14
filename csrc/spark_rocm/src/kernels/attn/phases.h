@@ -72,7 +72,7 @@ DenseOperands carve_dense(Path path, void* workspace, int rows, int heads);
 void prepare_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                    cudaStream_t stream);
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream);
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0);
 #if defined(TELA_ROCM)
 bool rocm_bf16_attn_enabled();
 std::size_t rocm_bf16_dense_bytes(int rows, int heads);
@@ -83,7 +83,7 @@ void run_dense_bf16_rocm(const Source& src, const std::int32_t* order, int rows,
 void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                             Fp4PvMode pv_mode, cudaStream_t stream);
 void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-                        Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream);
+                        Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0);
 void repack_dense_int8_to_fp4_120a(const DenseOperands& ops, int rows, int heads, cudaStream_t stream);
 Shape pick_fp4_shape_120a(const Device& device, Fp4PvMode pv_mode);
 
