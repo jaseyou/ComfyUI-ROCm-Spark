@@ -283,6 +283,10 @@ __device__ __forceinline__ int next_summary_group(const std::uint32_t* my_bits, 
 
 __device__ __forceinline__ void reduce_anchor(const float* centroid_mean, float* anchor, int h, int d,
                                               int video_tokens, int padded) {
+  if (video_tokens <= 0) {
+    anchor[h * head_dim + d] = 0.f;
+    return;
+  }
   float qsum = 0.f;
   const int vtiles = (video_tokens + tile - 1) / tile;
   for (int qb = 0; qb < vtiles; ++qb) {

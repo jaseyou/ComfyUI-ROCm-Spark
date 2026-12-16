@@ -952,7 +952,8 @@ struct RocmSparkSmem {
 __device__ __forceinline__ void rocm_lds_barrier() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
   asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || \
+    defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
   __syncthreads();
@@ -964,7 +965,8 @@ __device__ __forceinline__ float rocm_fmax_fast(float a, float b) {
   float r;
   asm("v_max_num_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
   return r;
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) || \
+    defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   float r;
   asm("v_max_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
   return r;
@@ -980,16 +982,18 @@ __device__ __forceinline__ float rocm_fast_exp2(float x) {
 }
 
 __device__ __forceinline__ std::uint32_t rocm_pack_u8_hw(float a, float b, float c, float d) {
-  // Hardware v_cvt_pk_u8_f32 performs IEEE round-to-nearest-even and saturates to [0, 255].
-  std::uint32_t r = __builtin_amdgcn_cvt_pk_u8_f32(a, 0, 0u);
-  r = __builtin_amdgcn_cvt_pk_u8_f32(b, 1, r);
-  r = __builtin_amdgcn_cvt_pk_u8_f32(c, 2, r);
-  r = __builtin_amdgcn_cvt_pk_u8_f32(d, 3, r);
+  // Hardware v_cvt_pk_u8_f32 truncates toward zero and saturates to [0, 255]; add 0.5f for round-to-nearest.
+  std::uint32_t r = __builtin_amdgcn_cvt_pk_u8_f32(a + 0.5f, 0, 0u);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(b + 0.5f, 1, r);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(c + 0.5f, 2, r);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(d + 0.5f, 3, r);
   return r;
 }
 
 __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactParams pm) {
-#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
   constexpr bool kGfx12 = true;
 #else
@@ -1051,6 +1055,7 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
 
   auto run_pv_u8 = [&](const float (&scores)[4][8], float tile_max, bool any_valid) {
     if (!__any_sync(0xffffffffu, any_valid && (tile_max > m_max + pm.pv_tau))) return;
+#if defined(__gfx1201__) || defined(__gfx1200__)
     if (any_valid && tile_max > m_max) {
       const float alpha = (m_max > k_masked) ? rocm_fast_exp2(m_max - tile_max) : 0.f;
       m_max = tile_max;
@@ -1061,7 +1066,6 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
         for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
       }
     }
-#if defined(__gfx1201__) || defined(__gfx1200__)
     constexpr float kFp8Shift = 8.0f;
     ptx::rocm_int2v p_fp8[4];
     float tile_sum_f = 0.f;
@@ -1106,10 +1110,26 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
       }
     }
 #else
+    float tile_scale = 0.f;
+    if (any_valid) {
+      if (tile_max > m_max) {
+        const float alpha = (m_max > k_masked) ? rocm_fast_exp2(m_max - tile_max) : 0.f;
+        m_max = tile_max;
+        l_sum *= alpha;
+#pragma unroll
+        for (int dp = 0; dp < 8; ++dp) {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
+        }
+        tile_scale = 1.0f;
+      } else {
+        tile_scale = rocm_fast_exp2(tile_max - m_max);
+      }
+    }
     constexpr float kU8Shift = 7.99435344f;
     ptx::rocm_int4v p_u8[4];
-    float tile_sum_f = 0.f;
-    const float ref = kU8Shift - m_max;
+    std::uint32_t tile_sum_u = 0u;
+    const float ref = any_valid ? (kU8Shift - tile_max) : k_neg;
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       const float e0 = rocm_fast_exp2(scores[nt][0] + ref);
@@ -1120,9 +1140,10 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
       const float e5 = rocm_fast_exp2(scores[nt][5] + ref);
       const float e6 = rocm_fast_exp2(scores[nt][6] + ref);
       const float e7 = rocm_fast_exp2(scores[nt][7] + ref);
-      tile_sum_f += ((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7));
       const std::uint32_t u_lo = rocm_pack_u8_hw(e0, e1, e2, e3);
       const std::uint32_t u_hi = rocm_pack_u8_hw(e4, e5, e6, e7);
+      tile_sum_u = __builtin_amdgcn_sad_u8(u_lo, 0u, tile_sum_u);
+      tile_sum_u = __builtin_amdgcn_sad_u8(u_hi, 0u, tile_sum_u);
       const std::uint32_t p_lo = __shfl_xor(u_lo, 16);
       const std::uint32_t p_hi = __shfl_xor(u_hi, 16);
       const std::uint32_t ev_lo = k_hi ? p_lo : u_lo;
@@ -1138,8 +1159,8 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
       p_u8[nt][2] = static_cast<int>(__byte_perm(t1, t3, 0x5410u));
       p_u8[nt][3] = static_cast<int>(__byte_perm(t1, t3, 0x7632u));
     }
-    tile_sum_f += __shfl_xor(tile_sum_f, 16);
-    l_sum += tile_sum_f;
+    tile_sum_u += __shfl_xor(tile_sum_u, 16);
+    l_sum = fmaf(static_cast<float>(tile_sum_u), tile_scale, l_sum);
 
 #pragma unroll
     for (int dp = 0; dp < 8; ++dp) {
@@ -1150,7 +1171,7 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
         pv_i32 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, vb, false, p_u8[nt], pv_i32, false);
       }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) o_acc[dp][i] += static_cast<float>(pv_i32[i]);
+      for (int i = 0; i < 8; ++i) o_acc[dp][i] = fmaf(static_cast<float>(pv_i32[i]), tile_scale, o_acc[dp][i]);
     }
 #endif
   };
@@ -1393,7 +1414,9 @@ __global__ void __launch_bounds__(128, 3) exact_sparse_rocm_gfx12(const ExactPar
 }
 
 __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactParams pm) {
-#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1153__)
 #if defined(__gfx1201__) || defined(__gfx1200__)
   constexpr bool kGfx12 = true;
 #else
@@ -1616,19 +1639,26 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
       tile_max = rocm_fmax_fast(tile_max, __shfl_xor(tile_max, 16));
 
       if (__any_sync(0xffffffffu, tile_max > m_max + pm.pv_tau)) {
-        if (tile_max > m_max) {
-          const float alpha = (m_max > k_masked) ? rocm_fast_exp2(m_max - tile_max) : 0.f;
-          m_max = tile_max;
-          l_sum *= alpha;
+        const bool any_valid = (tile_max > k_masked);
+        float tile_scale = 0.f;
+        if (any_valid) {
+          if (tile_max > m_max) {
+            const float alpha = (m_max > k_masked) ? rocm_fast_exp2(m_max - tile_max) : 0.f;
+            m_max = tile_max;
+            l_sum *= alpha;
 #pragma unroll
-          for (int dp = 0; dp < 8; ++dp) {
+            for (int dp = 0; dp < 8; ++dp) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
+              for (int i = 0; i < 8; ++i) o_acc[dp][i] *= alpha;
+            }
+            tile_scale = 1.0f;
+          } else {
+            tile_scale = rocm_fast_exp2(tile_max - m_max);
           }
         }
         ptx::rocm_int4v p_u8[4];
-        float tile_sum_f = 0.f;
-        const float ref = kU8Shift - m_max;
+        std::uint32_t tile_sum_u = 0u;
+        const float ref = any_valid ? (kU8Shift - tile_max) : k_neg;
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
           const float e0 = rocm_fast_exp2(scores[nt][0] + ref);
@@ -1639,9 +1669,10 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
           const float e5 = rocm_fast_exp2(scores[nt][5] + ref);
           const float e6 = rocm_fast_exp2(scores[nt][6] + ref);
           const float e7 = rocm_fast_exp2(scores[nt][7] + ref);
-          tile_sum_f += ((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7));
           const std::uint32_t u_lo = rocm_pack_u8_hw(e0, e1, e2, e3);
           const std::uint32_t u_hi = rocm_pack_u8_hw(e4, e5, e6, e7);
+          tile_sum_u = __builtin_amdgcn_sad_u8(u_lo, 0u, tile_sum_u);
+          tile_sum_u = __builtin_amdgcn_sad_u8(u_hi, 0u, tile_sum_u);
           const std::uint32_t p_lo = __shfl_xor(u_lo, 16);
           const std::uint32_t p_hi = __shfl_xor(u_hi, 16);
           const std::uint32_t ev_lo = k_hi ? p_lo : u_lo;
@@ -1657,8 +1688,8 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
           p_u8[nt][2] = static_cast<int>(__byte_perm(t1, t3, 0x5410u));
           p_u8[nt][3] = static_cast<int>(__byte_perm(t1, t3, 0x7632u));
         }
-        tile_sum_f += __shfl_xor(tile_sum_f, 16);
-        l_sum += tile_sum_f;
+        tile_sum_u += __shfl_xor(tile_sum_u, 16);
+        l_sum = fmaf(static_cast<float>(tile_sum_u), tile_scale, l_sum);
 
 #pragma unroll
         for (int dp = 0; dp < 8; dp += 2) {
@@ -1673,8 +1704,8 @@ __global__ void __launch_bounds__(256, 2) exact_dense_rocm_gfx12(const ExactPara
           }
 #pragma unroll
           for (int i = 0; i < 8; ++i) {
-            o_acc[dp + 0][i] += static_cast<float>(pv0[i]);
-            o_acc[dp + 1][i] += static_cast<float>(pv1[i]);
+            o_acc[dp + 0][i] = fmaf(static_cast<float>(pv0[i]), tile_scale, o_acc[dp + 0][i]);
+            o_acc[dp + 1][i] = fmaf(static_cast<float>(pv1[i]), tile_scale, o_acc[dp + 1][i]);
           }
         }
       }

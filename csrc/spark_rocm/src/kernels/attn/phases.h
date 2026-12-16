@@ -98,6 +98,8 @@ struct SparkArgs {
 std::size_t spark_bytes(int rows, int heads);
 namespace spark {
 void attend(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat16* out, cudaStream_t stream);
+void run_dense_exact_rocm(const Source& src, int rows, int heads, void* workspace, __nv_bfloat16* out,
+                          cudaStream_t stream);
 }
 
 }

@@ -13,6 +13,43 @@ logger = logging.getLogger("ComfyUI-ROCm-Spark")
 _LAYOUT_PARSE_CACHE: dict[tuple, Tuple[Optional[Tuple[Tuple[int, int], ...]], Optional[Tuple[int, int, int]], int]] = {}
 
 
+def _is_sparse_attn_override(fn: Any) -> bool:
+    """判断已安装的注意力覆写函数是否来自 ComfyUI 官方 BlockSparseAttention (sol-attn / VSA) 或本插件。"""
+    if fn is None:
+        return False
+    if getattr(fn, "_rocm_spark_override", False):
+        return True
+    mod = str(getattr(fn, "__module__", "") or "")
+    qual = str(getattr(fn, "__qualname__", "") or "")
+    return "nodes_sparse_attention" in mod or "make_attention_override" in qual
+
+
+def _detect_sol_attn_conflict(model_patcher: Any, transformer_options: dict, self_override: Any) -> Optional[str]:
+    """双向检测是否与 BlockSparseAttention (sol-attn) 或其它覆盖节点发生互斥。"""
+    callbacks = getattr(model_patcher, "callbacks", None)
+    if isinstance(callbacks, dict):
+        for cb_group in callbacks.values():
+            if isinstance(cb_group, dict) and "block_sparse_attention" in cb_group:
+                return "检测到 ComfyUI 官方 BlockSparseAttention (sol-attn) 回调已挂载"
+
+    patches_replace = transformer_options.get("patches_replace") if isinstance(transformer_options, dict) else None
+    if isinstance(patches_replace, dict):
+        dit_patches = patches_replace.get("dit")
+        if isinstance(dit_patches, dict):
+            blk0 = dit_patches.get(("double_block", 0))
+            if blk0 is not None and "nodes_sparse_attention" in str(getattr(blk0, "__module__", "") or ""):
+                return "检测到 BlockSparseAttention (sol-attn) 已替换 MiniMax-H3 double_block 注意力槽位"
+
+    current = transformer_options.get("optimized_attention_override") if isinstance(transformer_options, dict) else None
+    if self_override is not None and current is not None and current is not self_override:
+        if _is_sparse_attn_override(current):
+            return "检测到 optimized_attention_override 已被 BlockSparseAttention (sol-attn) 接管"
+        owner = f"{getattr(current, '__module__', '')}.{getattr(current, '__qualname__', type(current).__name__)}"
+        return f"检测到 optimized_attention_override 已被后置节点覆写 ({owner})"
+
+    return None
+
+
 def _extract_minimax_h3_sparse_info(
     layout: Any, total_rows: int
 ) -> Tuple[Optional[Tuple[Tuple[int, int], ...]], Optional[Tuple[int, int, int]], int]:
@@ -100,6 +137,8 @@ class _SparkRuntimeState:
         self.stats_sparse: int = 0
         self.stats_dense: int = 0
         self.logged_first_sparse: bool = False
+        self.logged_first_warmup_dense: bool = False
+        self.logged_conflict: bool = False
         # 步数同步缓存：避免每层重复 .item() / .cpu().tolist()
         self._cached_sigmas_key: Optional[tuple] = None
         self._cached_sigma_val: float = 0.0
@@ -152,7 +191,11 @@ class _SparkRuntimeState:
         )
         if key == self._cached_table_key and self._cached_steps_arr is not None:
             return self._cached_steps_arr
-        arr = sample_sigmas[:-1].detach().float().cpu().tolist()
+        tbl = sample_sigmas.detach().float()
+        if tbl.ndim >= 2:
+            tbl = tbl[0]
+        tbl = tbl.reshape(-1)
+        arr = tbl[:-1].cpu().tolist() if tbl.numel() >= 2 else tbl.cpu().tolist()
         self._cached_table_key = key
         self._cached_steps_arr = arr
         return arr
@@ -246,6 +289,13 @@ class ApplyRocmSparkAttention:
                         "tooltip": "auto: 显存宽裕时零拷贝驻留 GPU、紧凑时自动退回锁页内存异步 DMA；pinned_cpu: 严格 0 MiB 常驻显存；gpu: 强制零拷贝驻留 GPU。",
                     },
                 ),
+                "warmup_dense_backend": (
+                    ["auto", "native_wmma", "passthrough"],
+                    {
+                        "default": "auto",
+                        "tooltip": "auto: 若前置已挂 comfy-kitchen 等稠密加速后端则链式沿用，否则在长序列预热步启用自研零冲突 v_wmma 稠密核（避免掉回慢速 PyTorch SDPA）；native_wmma: 预热步强制走自研稠密核；passthrough: 仅链式沿用前置/原生后端。",
+                    },
+                ),
             },
         }
 
@@ -262,6 +312,7 @@ class ApplyRocmSparkAttention:
         min_seq_len: int = 8192,
         reuse_reblock: bool = True,
         perm_cache_mode: str = "auto",
+        warmup_dense_backend: str = "auto",
     ):
         m = model.clone()
         if not enabled:
@@ -271,6 +322,37 @@ class ApplyRocmSparkAttention:
             return (m,)
 
         state = _SparkRuntimeState()
+        topts = m.model_options.setdefault("transformer_options", {})
+        prev_override = topts.get("optimized_attention_override")
+
+        # 关键修复 1：检查前置是否已挂载 BlockSparseAttention (sol-attn)，绝不静默零命中也不将其链入稠密回退
+        pre_conflict = _detect_sol_attn_conflict(m, topts, None)
+        if pre_conflict is not None or _is_sparse_attn_override(prev_override):
+            logger.warning(
+                "ComfyUI-ROCm-Spark 冲突警告: %s。ROCm-Spark 与 BlockSparseAttention (sol-attn) 互斥，"
+                "同时挂载会导致 ROCm-Spark 零命中（spark_hits=0），请在工作流中二选一！",
+                pre_conflict or "前置已存在另一个稀疏注意力覆写",
+            )
+            state.logged_conflict = True
+            dense_override = None
+        else:
+            # 关键修复 2：链式保留前置稠密加速后端（如 ModelAttentionBackend = comfy-kitchen INT8），
+            # 彻底杜绝 warmup 步或回退路径把 comfy-kitchen 覆写掉而退回慢速 PyTorch BF16 SDPA！
+            dense_override = prev_override
+
+        has_native_dense = spark_ops.dense_attention_available()
+
+        def call_passthrough(orig_func, q, k, v, heads, mask=None, attn_precision=None,
+                             skip_reshape=False, skip_output_reshape=False, **kwargs):
+            if dense_override is not None:
+                return dense_override(
+                    orig_func, q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                    skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
+                )
+            return orig_func(
+                q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
+            )
 
         def spark_override(orig_func, q, k, v, heads, mask=None, attn_precision=None,
                            skip_reshape=False, skip_output_reshape=False, **kwargs):
@@ -278,8 +360,8 @@ class ApplyRocmSparkAttention:
 
             if mask is not None or kwargs.get("enable_gqa", False):
                 state.stats_dense += 1
-                return orig_func(
-                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                return call_passthrough(
+                    orig_func, q, k, v, heads, mask=mask, attn_precision=attn_precision,
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
@@ -304,16 +386,16 @@ class ApplyRocmSparkAttention:
                 or not q.is_cuda
             ):
                 state.stats_dense += 1
-                return orig_func(
-                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                return call_passthrough(
+                    orig_func, q, k, v, heads, mask=mask, attn_precision=attn_precision,
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
             custom_scale = kwargs.get("scale", None)
             if custom_scale is not None and abs(float(custom_scale) - (1.0 / math.sqrt(128.0))) > 1e-4:
                 state.stats_dense += 1
-                return orig_func(
-                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                return call_passthrough(
+                    orig_func, q, k, v, heads, mask=mask, attn_precision=attn_precision,
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
@@ -321,8 +403,8 @@ class ApplyRocmSparkAttention:
             video_ranges, grid_3d, v_tokens = _extract_minimax_h3_sparse_info(h3_layout, seq_q)
             if v_tokens < 128:
                 state.stats_dense += 1
-                return orig_func(
-                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                return call_passthrough(
+                    orig_func, q, k, v, heads, mask=mask, attn_precision=attn_precision,
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
@@ -330,8 +412,36 @@ class ApplyRocmSparkAttention:
             step_idx, total_steps = state.resolve_step(transformer_options, shape_sig)
             if step_idx < warmup_steps:
                 state.stats_dense += 1
-                return orig_func(
-                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                use_native_dense = has_native_dense and (
+                    warmup_dense_backend == "native_wmma"
+                    or (warmup_dense_backend == "auto" and dense_override is None)
+                )
+                if use_native_dense:
+                    try:
+                        orig_dtype = q.dtype
+                        out_3d = spark_ops.dense_attention_bf16(q_4d, k_4d, v_4d)
+                        if not state.logged_first_warmup_dense:
+                            state.logged_first_warmup_dense = True
+                            logger.info(
+                                "ComfyUI-ROCm-Spark 预热稠密步启用原生 v_wmma 稠密核: seq=%d, heads=%d, step=%d/%d (warmup=%d)",
+                                seq_q, heads, step_idx, total_steps, warmup_steps,
+                            )
+                        if out_3d.dtype != orig_dtype:
+                            out_3d = out_3d.to(orig_dtype)
+                        if skip_output_reshape:
+                            return out_3d.view(bsz, seq_q, heads, dim_head).transpose(1, 2)
+                        return out_3d
+                    except Exception as e:
+                        logger.warning("ComfyUI-ROCm-Spark 原生稠密预热步回退: %s", e)
+                elif not state.logged_first_warmup_dense:
+                    state.logged_first_warmup_dense = True
+                    backend_desc = "前置加速后端(链式保留)" if dense_override is not None else "原生透传"
+                    logger.info(
+                        "ComfyUI-ROCm-Spark 预热稠密步走%s: seq=%d, heads=%d, step=%d/%d (warmup=%d)",
+                        backend_desc, seq_q, heads, step_idx, total_steps, warmup_steps,
+                    )
+                return call_passthrough(
+                    orig_func, q, k, v, heads, mask=mask, attn_precision=attn_precision,
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
@@ -365,7 +475,7 @@ class ApplyRocmSparkAttention:
                     state.logged_first_sparse = True
                     store_loc = "GPU(零拷贝)" if perm_out.is_cuda else ("PinnedCPU(异步DMA)" if perm_out.is_pinned() else "CPU")
                     logger.info(
-                        "ComfyUI-ROCm-Spark v2 首次命中稀疏注意力: seq=%d, video_tokens=%d, heads=%d, "
+                        "ComfyUI-ROCm-Spark v2.1 首次命中稀疏注意力: seq=%d, video_tokens=%d, heads=%d, "
                         "grid_3d=%s, topk=%.2f, step=%d/%d, warmup=%d, reuse=%s, perm=%s",
                         seq_q, v_tokens, heads, grid_3d, topk, step_idx, total_steps, warmup_steps,
                         reuse_reblock, store_loc,
@@ -376,14 +486,60 @@ class ApplyRocmSparkAttention:
                     return out_3d.view(bsz, seq_q, heads, dim_head).transpose(1, 2)
                 return out_3d
             except Exception as e:
-                logger.warning("ComfyUI-ROCm-Spark 执行回退至原生注意力: %s", e)
+                logger.warning("ComfyUI-ROCm-Spark 执行回退至稠密注意力: %s", e)
                 state.stats_dense += 1
-                return orig_func(
-                    q, k, v, heads, mask=mask, attn_precision=attn_precision,
+                return call_passthrough(
+                    orig_func, q, k, v, heads, mask=mask, attn_precision=attn_precision,
                     skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs
                 )
 
-        m.model_options.setdefault("transformer_options", {})["optimized_attention_override"] = spark_override
+        spark_override._rocm_spark_override = True
+        topts["optimized_attention_override"] = spark_override
+
+        # 关键修复 3：挂载 ON_PREPARE_STATE 与 ON_CLEANUP 回调，双向捕获后置 sol-attn 覆写并自动回收缓存
+        try:
+            import comfy.patcher_extension
+
+            def _on_prepare_state(model_patcher, timestep, model_options):
+                if state.logged_conflict:
+                    return
+                cur_topts = model_options.get("transformer_options", {}) if isinstance(model_options, dict) else {}
+                reason = _detect_sol_attn_conflict(model_patcher, cur_topts, spark_override)
+                if reason is not None:
+                    state.logged_conflict = True
+                    logger.warning(
+                        "ComfyUI-ROCm-Spark 运行时冲突警告: %s。ROCm-Spark 已被绕过或覆写（实际 spark_hits=0），"
+                        "请移除 BlockSparseAttention (sol-attn) 或仅保留一种稀疏注意力节点！",
+                        reason,
+                    )
+
+            def _on_cleanup(model_patcher):
+                if state.stats_sparse == 0 and (state.stats_dense > 0 or state.logged_conflict):
+                    logger.warning(
+                        "ComfyUI-ROCm-Spark 采样结束统计: sparse_hits=0, dense_hits=%d（若预期开启稀疏，请检查是否与 "
+                        "BlockSparseAttention 互斥、序列长度 < min_seq_len(%d) 或 warmup_steps(%d) >= 总步数）。",
+                        state.stats_dense, min_seq_len, warmup_steps,
+                    )
+                state.reset()
+                state.stats_sparse = 0
+                state.stats_dense = 0
+                state.logged_first_warmup_dense = False
+                state.logged_conflict = False
+
+            if hasattr(m, "add_callback_with_key"):
+                m.add_callback_with_key(
+                    comfy.patcher_extension.CallbacksMP.ON_PREPARE_STATE,
+                    "rocm_spark_health_check",
+                    _on_prepare_state,
+                )
+                m.add_callback_with_key(
+                    comfy.patcher_extension.CallbacksMP.ON_CLEANUP,
+                    "rocm_spark_cleanup",
+                    _on_cleanup,
+                )
+        except Exception:
+            pass
+
         return (m,)
 
 

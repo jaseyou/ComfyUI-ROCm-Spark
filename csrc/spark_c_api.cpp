@@ -132,4 +132,48 @@ int rocm_spark_attend(const void* q, const void* k, const void* v,
   }
 }
 
+std::size_t rocm_spark_dense_workspace_bytes(int rows, int heads) {
+  try {
+    return h3::attn::spark_bytes(rows, heads);
+  } catch (const std::exception& e) {
+    set_err(e.what());
+    return 0;
+  }
+}
+
+int rocm_spark_attend_dense(const void* q, const void* k, const void* v,
+                            long long row_stride, long long head_stride,
+                            int rows, int heads,
+                            void* workspace, std::size_t ws_bytes,
+                            void* out, void* hip_stream) {
+  try {
+    if (!q || !k || !v || !out || !workspace) {
+      set_err("rocm_spark_attend_dense: null required pointer");
+      return -1;
+    }
+    const std::size_t need = h3::attn::spark_bytes(rows, heads);
+    if (ws_bytes < need) {
+      set_err("rocm_spark_attend_dense: workspace too small (" + std::to_string(ws_bytes) + " < " +
+              std::to_string(need) + ")");
+      return -1;
+    }
+    auto stream = reinterpret_cast<cudaStream_t>(hip_stream);
+    h3::attn::Source src{};
+    src.q = reinterpret_cast<const __nv_bfloat16*>(q);
+    src.k = reinterpret_cast<const __nv_bfloat16*>(k);
+    src.v = reinterpret_cast<const __nv_bfloat16*>(v);
+    src.row_stride = row_stride;
+    src.head_stride = head_stride;
+    src.input = h3::attn::Input::normed;
+    src.queries = rows;
+
+    h3::attn::spark::run_dense_exact_rocm(
+        src, rows, heads, workspace, reinterpret_cast<__nv_bfloat16*>(out), stream);
+    return 0;
+  } catch (const std::exception& e) {
+    set_err(e.what());
+    return -1;
+  }
+}
+
 }  // extern "C"

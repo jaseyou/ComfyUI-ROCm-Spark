@@ -61,6 +61,24 @@ def _load_lib() -> ctypes.CDLL:
     ]
     lib.rocm_spark_attend.restype = ctypes.c_int
 
+    if hasattr(lib, "rocm_spark_dense_workspace_bytes") and hasattr(lib, "rocm_spark_attend_dense"):
+        lib.rocm_spark_dense_workspace_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
+        lib.rocm_spark_dense_workspace_bytes.restype = ctypes.c_size_t
+        lib.rocm_spark_attend_dense.argtypes = [
+            ctypes.c_void_p,  # q
+            ctypes.c_void_p,  # k
+            ctypes.c_void_p,  # v
+            ctypes.c_longlong,  # row_stride
+            ctypes.c_longlong,  # head_stride
+            ctypes.c_int,  # rows
+            ctypes.c_int,  # heads
+            ctypes.c_void_p,  # workspace
+            ctypes.c_size_t,  # ws_bytes
+            ctypes.c_void_p,  # out
+            ctypes.c_void_p,  # hip_stream
+        ]
+        lib.rocm_spark_attend_dense.restype = ctypes.c_int
+
     _LIB = lib
     return lib
 
@@ -338,3 +356,79 @@ def spark_attention_bf16(
             new_perms[b].copy_(cur_perm, non_blocking=new_perms.is_pinned())
 
     return out, new_perms
+
+
+def dense_attention_available() -> bool:
+    if not is_available():
+        return False
+    lib = _load_lib()
+    return hasattr(lib, "rocm_spark_dense_workspace_bytes") and hasattr(lib, "rocm_spark_attend_dense")
+
+
+def dense_attention_bf16(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> torch.Tensor:
+    """在 ROCm (gfx1201/gfx1100/gfx115x) 上执行原生零冲突 v_wmma 全稠密注意力。
+
+    用于未前置 comfy-kitchen 时的 warmup 稠密步，避免掉回慢速且高显存占用的 PyTorch BF16 SDPA。
+    输入 q, k, v: [B, H, N, 128] BF16 GPU 张量；返回 out: [B, N, H * 128] BF16 张量。
+    """
+    lib = _load_lib()
+    if not (hasattr(lib, "rocm_spark_dense_workspace_bytes") and hasattr(lib, "rocm_spark_attend_dense")):
+        raise RuntimeError("当前 libcomfy_rocm_spark.so 未包含 rocm_spark_attend_dense，请重新运行 build.sh 编译。")
+    assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4
+    bsz, heads, rows, head_dim = q.shape
+    assert head_dim == 128, f"ROCm Spark Dense 仅支持 head_dim=128，当前为 {head_dim}"
+
+    if q.dtype != torch.bfloat16:
+        q = q.to(torch.bfloat16)
+    if k.dtype != torch.bfloat16:
+        k = k.to(torch.bfloat16)
+    if v.dtype != torch.bfloat16:
+        v = v.to(torch.bfloat16)
+
+    if not (
+        q.stride(3) == 1
+        and k.stride(3) == 1
+        and v.stride(3) == 1
+        and q.stride(2) == k.stride(2) == v.stride(2)
+        and q.stride(1) == k.stride(1) == v.stride(1)
+    ):
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+
+    row_stride = int(q.stride(2))
+    head_stride = int(q.stride(1))
+    device = q.device
+
+    ws_bytes = int(lib.rocm_spark_dense_workspace_bytes(rows, heads))
+    if ws_bytes <= 0:
+        err = lib.rocm_spark_last_error().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"rocm_spark_dense_workspace_bytes failed: {err}")
+
+    workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=device)
+    out = torch.empty((bsz, rows, heads * head_dim), dtype=torch.bfloat16, device=device)
+    stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
+
+    for b in range(bsz):
+        rc = lib.rocm_spark_attend_dense(
+            q[b].data_ptr(),
+            k[b].data_ptr(),
+            v[b].data_ptr(),
+            row_stride,
+            head_stride,
+            rows,
+            heads,
+            workspace.data_ptr(),
+            ws_bytes,
+            out[b].data_ptr(),
+            stream_ptr,
+        )
+        if rc != 0:
+            err = lib.rocm_spark_last_error().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"rocm_spark_attend_dense failed (rc={rc}): {err}")
+
+    return out

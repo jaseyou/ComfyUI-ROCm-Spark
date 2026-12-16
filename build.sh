@@ -114,8 +114,13 @@ PIDS=()
 for src in "${CU_SRCS[@]}"; do
   base="$(basename "$src" .cu)"
   obj="${BUILD_DIR}/${base}.o"
+  EXTRA_CU_FLAGS=()
+  if [ "$base" = "reblock" ]; then
+    # 消除 Clang HIP 默认 FMA 收缩在 SMEM/Global 路径间造成的边界索引漂移
+    EXTRA_CU_FLAGS+=("-ffp-contract=off")
+  fi
   echo "[HIP] 编译 ${base}.cu (${ROCM_ARCHS})..."
-  "$CXX" "${HIP_FLAGS[@]}" -c "$src" -o "$obj" &
+  "$CXX" "${HIP_FLAGS[@]}" "${EXTRA_CU_FLAGS[@]}" -c "$src" -o "$obj" &
   PIDS+=("$!")
   OBJS+=("$obj")
 done

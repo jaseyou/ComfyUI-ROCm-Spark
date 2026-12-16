@@ -130,6 +130,23 @@ void attend(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat1
   run_spark_ordered(src, a, nullptr, workspace, out, stream);
 }
 
+void run_dense_exact_rocm(const Source& src, int rows, int heads, void* workspace, __nv_bfloat16* out,
+                          cudaStream_t stream) {
+  if (rows < 1 || heads < 1 || heads > 65535)
+    throw std::runtime_error("run_dense_exact_rocm: rows and heads must be positive");
+  if (div_up(rows, tile) > max_tiles)
+    throw std::runtime_error("run_dense_exact_rocm: more rows than 16-bit key tile ids reach");
+  Dims dims = dims_of(rows, heads);
+  dims.queries = src.queries > 0 ? src.queries : rows;
+  dims.video_tokens = 0;
+  dims.sink_first = 0;
+  dims.topk = 0;
+  const Buffers b = carve(workspace, dims);
+  quantize(src, dims, nullptr, nullptr, nullptr, b, stream);
+  quantize_and_summarize_kv(src, dims, nullptr, nullptr, b, stream, false, false);
+  run_exact(dims, nullptr, nullptr, b, out, Path::mma_int8, stream, false);
+}
+
 }
 
 std::size_t spark_bytes(int rows, int heads) { return spark::carve(nullptr, dims_of(rows, heads)).bytes; }

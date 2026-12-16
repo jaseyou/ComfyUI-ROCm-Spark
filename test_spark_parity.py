@@ -97,6 +97,63 @@ def main():
             _ = float(sig.reshape(-1)[0].item())
     print("[Case 4: inference_mode safety check]        PASS (0 _version access)")
 
+    # 1e. 验证原生零冲突 v_wmma 全稠密预热核（dense_attention_bf16）精度
+    assert spark_ops.dense_attention_available(), "rocm_spark_attend_dense 未导出"
+    out_dense = spark_ops.dense_attention_bf16(q, k, v)
+    torch.cuda.synchronize()
+    cos_dense = F.cosine_similarity(out_dense.float().flatten(), ref.flatten(), dim=0).item()
+    rel_dense = (out_dense.float() - ref).norm().item() / ref.norm().item()
+    nan_dense = torch.isnan(out_dense).sum().item()
+    print(f"[Case 5: Native v_wmma dense warmup kernel]  cos={cos_dense:.6f} rel_l2={rel_dense:.5f} nan={nan_dense}")
+    assert nan_dense == 0 and cos_dense > 0.995, f"dense kernel accuracy too low: cos={cos_dense}, nan={nan_dense}"
+
+    # 1f. 验证 ApplyRocmSparkAttention 链式保留前置后端（如 comfy-kitchen INT8）与 sol-attn 互斥检测
+    import types
+    pkg = types.ModuleType("_rocm_spark_pkg")
+    pkg.__path__ = [str(Path(__file__).resolve().parent)]
+    sys.modules["_rocm_spark_pkg"] = pkg
+    sys.modules["_rocm_spark_pkg.spark_ops"] = spark_ops
+    spec = importlib.util.spec_from_file_location("_rocm_spark_pkg.nodes", Path(__file__).resolve().parent / "nodes.py")
+    nodes_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nodes_mod)
+
+    class _DummyModel:
+        def __init__(self, opts=None, cbs=None):
+            self.model_options = opts if opts is not None else {"transformer_options": {}}
+            self.callbacks = cbs if cbs is not None else {}
+
+        def clone(self):
+            return _DummyModel(
+                {"transformer_options": dict(self.model_options.get("transformer_options", {}))},
+                {k: dict(v) for k, v in self.callbacks.items()},
+            )
+
+    prev_hits = [0]
+    orig_hits = [0]
+
+    def _fake_kitchen_override(orig_fn, q_, k_, v_, heads_, **kw):
+        prev_hits[0] += 1
+        return torch.zeros((q_.shape[0], q_.shape[2], heads_ * 128), dtype=q_.dtype, device=q_.device)
+
+    def _fake_orig(q_, k_, v_, heads_, **kw):
+        orig_hits[0] += 1
+        return torch.zeros((q_.shape[0], q_.shape[2], heads_ * 128), dtype=q_.dtype, device=q_.device)
+
+    dm = _DummyModel({"transformer_options": {"optimized_attention_override": _fake_kitchen_override}})
+    node = nodes_mod.ApplyRocmSparkAttention()
+    (dm_patched,) = node.apply(dm, enabled=True, warmup_steps=1, topk=0.25, min_seq_len=256, warmup_dense_backend="auto")
+    ov = dm_patched.model_options["transformer_options"]["optimized_attention_override"]
+    ss = torch.tensor([1.0, 0.5, 0.0], device=dev)
+    # Step 0 (warmup): 必须链式命中前置 _fake_kitchen_override，而非掉回 orig_func!
+    ov(_fake_orig, q, k, v, H, skip_reshape=True, transformer_options={"sigmas": ss[0:1], "sample_sigmas": ss, "block_index": 0})
+    assert prev_hits[0] == 1 and orig_hits[0] == 0, f"warmup 未链式调用前置加速后端: prev={prev_hits[0]}, orig={orig_hits[0]}"
+
+    # 冲突检测验证：前置挂 block_sparse_attention 回调必须被检出
+    dm_conflict = _DummyModel(cbs={"on_prepare_state": {"block_sparse_attention": lambda *a: None}})
+    reason = nodes_mod._detect_sol_attn_conflict(dm_conflict, dm_conflict.model_options["transformer_options"], ov)
+    assert reason is not None, "未能检测到 BlockSparseAttention (sol-attn) 互斥冲突"
+    print(f"[Case 6: Chained dense & sol-attn detector]  PASS (prev_hits={prev_hits[0]}, conflict='{reason}')")
+
     # 2. MiniMax-H3 10s 768p 规模 (N=70784, H=28, D=128) 纯注意力速度对打
     N_big, H_big = 70784, 28
     v_ranges_big = ((1664, N_big),)  # 69,120 video tokens (61x24x44 -> 64416, aligned 69120)
@@ -122,6 +179,8 @@ def main():
     ms_reblock = bench(lambda: spark_ops.spark_attention_bf16(qb, kb, vb, topk=0.20, video_row_ranges=v_ranges_big, perm_cache_mode="gpu"))
     ms_gpu = bench(lambda: spark_ops.spark_attention_bf16(qb, kb, vb, topk=0.20, video_row_ranges=v_ranges_big, cached_perm_cpu=perm_big_gpu))
     ms_pin = bench(lambda: spark_ops.spark_attention_bf16(qb, kb, vb, topk=0.20, video_row_ranges=v_ranges_big, cached_perm_cpu=perm_big_pin))
+    spark_ops.dense_attention_bf16(qb, kb, vb)
+    ms_native_dense = bench(lambda: spark_ops.dense_attention_bf16(qb, kb, vb))
 
     qb_c, kb_c, vb_c = qb.contiguous(), kb.contiguous(), vb.contiguous()
     ms_sdpa = None
@@ -148,12 +207,13 @@ def main():
 
     if ms_sdpa is not None:
         print(
-            f"[Bench N={N_big}, H={H_big}] {sdpa_label}={ms_sdpa:.1f}ms | Spark(reblock)={ms_reblock:.1f}ms ({ms_sdpa/ms_reblock:.2f}x) | "
+            f"[Bench N={N_big}, H={H_big}] {sdpa_label}={ms_sdpa:.1f}ms | NativeDense={ms_native_dense:.1f}ms ({ms_sdpa/ms_native_dense:.2f}x) | "
+            f"Spark(reblock)={ms_reblock:.1f}ms ({ms_sdpa/ms_reblock:.2f}x) | "
             f"Spark(GPU-reuse)={ms_gpu:.1f}ms ({ms_sdpa/ms_gpu:.2f}x) | Spark(PinnedCPU-reuse)={ms_pin:.1f}ms ({ms_sdpa/ms_pin:.2f}x)"
         )
     else:
         print(
-            f"[Bench N={N_big}, H={H_big}] SDPA=N/A | Spark(reblock)={ms_reblock:.1f}ms | "
+            f"[Bench N={N_big}, H={H_big}] SDPA=N/A | NativeDense={ms_native_dense:.1f}ms | Spark(reblock)={ms_reblock:.1f}ms | "
             f"Spark(GPU-reuse)={ms_gpu:.1f}ms | Spark(PinnedCPU-reuse)={ms_pin:.1f}ms"
         )
     print("ROCM_SPARK_UNIT_TEST_OK")
